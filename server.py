@@ -8,6 +8,8 @@ from urllib.parse import urlparse, parse_qs
 from curl_cffi import requests as cffi_requests
 
 PORT = int(os.environ.get("PORT", 10000))
+PUSH_TOKEN = os.environ.get("PUSH_TOKEN", "")  # optional shared secret for /push
+PUSH_FRESH_SECS = 600  # reuse pushed equipment for 10 minutes
 SIEL_ORIGIN = "https://siel.tools"
 SIEL_API_BASE = "https://siel.tools/api/players/eu"
 NOTICE_LIST_URL = "https://aion2.plaync.com/en-us/board/notice/list"
@@ -71,11 +73,11 @@ def parse_it_cards(gear_html):
         # Bound chunk before next major section
         card_html = re.split(r'</section>|</article>|<div\s+class="(?:doll|win|gear-sec)', chunk, maxsplit=1)[0]
 
-        name_m = re.search(r'<span[^>]+class="[^"]*\bit-name\b([^"]*)"[^>]*>(.*?)</span>', card_html, flags=re.I | re.S)
+        name_m = re.search(r'<(span|div)\b[^>]*class="[^"]*\bit-name\b([^"]*)"[^>]*>(.*?)</\1>', card_html, flags=re.I | re.S)
         if not name_m:
             continue
-        cls_attr = name_m.group(1).lower()
-        name = clean_text(name_m.group(2))
+        cls_attr = name_m.group(2).lower()
+        name = clean_text(name_m.group(3))
 
         rarity = "Unique"
         for k, v in GRADE_MAP.items():
@@ -92,11 +94,12 @@ def parse_it_cards(gear_html):
         meta_m = re.search(r'<div[^>]+class="[^"]*\bit-meta\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         meta = clean_text(meta_m.group(1)) if meta_m else ""
 
-        icon_m = re.search(r'<img[^>]+src="(https://assets\.playnccdn\.com/static-aion2-gamedata/resources/(?:Icon_|UT_)[^"]+)"', card_html, flags=re.I)
+        icon_scope = re.sub(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>.*?</div>', '', card_html, flags=re.I | re.S)
+        icon_m = re.search(r'<img[^>]+src="(https://assets\.playnccdn\.com/static-aion2-gamedata/resources/(?:Icon_|UT_)[^"]+)"', icon_scope, flags=re.I)
         icon = icon_m.group(1) if icon_m else ""
 
         # Main stats (it-main)
-        main_stats = extract_spans(card_html, "it-main")
+        main_stats = extract_spans(card_html, "it-main") + extract_spans(card_html, "arc-main")
         if exceed:
             main_stats.insert(0, exceed)
         if meta:
@@ -115,10 +118,12 @@ def parse_it_cards(gear_html):
 
         # Skills (it-skills -> Actives)
         actives = []
-        skills_m = re.search(r'<div[^>]+class="[^"]*\bit-skills\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
+        skills_m = re.search(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if skills_m:
-            for sk_inner in re.findall(r'<span[^>]+class="[^"]*\bsk\b[^"]*"[^>]*>(.*?)</span>', skills_m.group(1), flags=re.I | re.S):
-                sk_txt = clean_text(sk_inner)
+            # each skill is <span class="sk">...<span class="sk-n">Name</span><b>+2</b></span> (nested spans)
+            sk_parts = re.split(r'<span(?=[^>]*\sclass="(?:[^"]*\s)?sk(?:\s[^"]*)?")', skills_m.group(1), flags=re.I)
+            for part in sk_parts[1:]:
+                sk_txt = clean_text("<span" + part)
                 if sk_txt:
                     actives.append(sk_txt)
 
@@ -266,6 +271,32 @@ def normalize_player(raw_data, name, server):
     }
 
 
+
+def store_push(payload):
+    """Stores data pushed by the local Bridge (residential IP, includes equipment)."""
+    if not isinstance(payload, dict):
+        return False, "Invalid payload"
+    name = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("name", ""))).strip()
+    srv = re.sub(r"[^a-zA-Z0-9]", "", str(payload.get("server", "nemon"))).lower() or "nemon"
+    if not name:
+        return False, "Missing name"
+    norm = normalize_player(payload.get("data"), name, srv)
+    if not norm:
+        return False, "Unrecognised player data"
+    key = f"{srv}:{name.lower()}"
+    eq = payload.get("equipment")
+    if isinstance(eq, list):
+        eq = [x for x in eq if isinstance(x, dict)]
+    else:
+        eq = []
+    if not eq:  # keep previous equipment if this push has none
+        eq = ((CHAR_STORE.get(key) or {}).get("player") or {}).get("equipment") or []
+    norm["player"]["equipment"] = eq
+    norm["pushed_at"] = time.time()
+    CHAR_STORE[key] = norm
+    return True, f"stored {len(eq)} items"
+
+
 def fetch_player(name, server):
     srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
     name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
@@ -294,7 +325,15 @@ def fetch_player(name, server):
             if resp.status_code == 200:
                 norm = normalize_player(resp.json(), name_clean, srv_clean)
                 if norm and (norm["player"]["combatPower"] > 0 or norm["player"]["itemLevel"] > 0):
-                    norm["player"]["equipment"] = scrape_siel_gear_page(srv_clean, name_clean)
+                    stored = CHAR_STORE.get(key) or {}
+                    stored_eq = (stored.get("player") or {}).get("equipment") or []
+                    fresh = bool(stored_eq) and (time.time() - stored.get("pushed_at", 0) < PUSH_FRESH_SECS)
+                    if fresh:
+                        equipment = stored_eq
+                        norm["pushed_at"] = stored.get("pushed_at")
+                    else:
+                        equipment = scrape_siel_gear_page(srv_clean, name_clean) or stored_eq
+                    norm["player"]["equipment"] = equipment
                     CHAR_STORE[key] = norm
                     return norm, None
             elif resp.status_code == 404:
@@ -306,6 +345,53 @@ def fetch_player(name, server):
         return CHAR_STORE[key], None
 
     return None, f"Siel.tools rate-limited or '{name_clean}' unavailable on {srv_clean.capitalize()}"
+
+
+
+def debug_siel(name, server):
+    """Diagnostics: shows what Siel.tools actually returns to this server."""
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
+    srv_id = SERVER_IDS.get(srv_clean, "2309")
+    report = {"server": srv_clean, "name": name_clean, "checks": []}
+
+    targets = [
+        ("overview_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"),
+        ("gear_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"),
+        ("api_player", f"{SIEL_API_BASE}/{srv_id}/{name_clean}"),
+        ("api_gear", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/gear"),
+        ("api_equipment", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/equipment"),
+        ("api_items", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/items"),
+    ]
+    for label, url in targets:
+        entry = {"label": label, "url": url}
+        try:
+            r = cffi_requests.get(url, impersonate="chrome", timeout=15,
+                                  headers={"Referer": f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"})
+            body = r.text or ""
+            entry["status"] = r.status_code
+            entry["length"] = len(body)
+            entry["content_type"] = r.headers.get("content-type", "")
+            if label.endswith("_html"):
+                entry["slot_links"] = len(re.findall(r'class="slot\s', body, flags=re.I))
+                entry["it_cards"] = len(re.findall(r'class="it[\s"]', body, flags=re.I))
+                entry["it_name_spans"] = len(re.findall(r'it-name', body, flags=re.I))
+                entry["has_script_root"] = bool(re.search(r'id="(root|app|__next|__nuxt)"', body, flags=re.I))
+                entry["snippet"] = clean_text(body[:600]) if r.status_code != 200 else body[:800]
+            else:
+                entry["snippet"] = body[:500]
+                try:
+                    js = r.json()
+                    entry["json_top_keys"] = list(js.keys())[:30] if isinstance(js, dict) else f"list[{len(js)}]"
+                    pl = js.get("player") if isinstance(js, dict) else None
+                    if isinstance(pl, dict):
+                        entry["player_keys"] = list(pl.keys())[:40]
+                except Exception:
+                    pass
+        except Exception as e:
+            entry["error"] = f"{type(e).__name__}: {e}"
+        report["checks"].append(entry)
+    return report
 
 
 def scrape_board(url, board_type):
@@ -343,7 +429,7 @@ class HubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -353,16 +439,35 @@ class HubHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
         self.send_header("Content-Length", "0")
         self.end_headers()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/push":
+            return self._send_json(404, {"error": "Not found"})
+        if PUSH_TOKEN and self.headers.get("X-Push-Token", "") != PUSH_TOKEN:
+            return self._send_json(403, {"error": "Forbidden"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 2_000_000:
+            return self._send_json(400, {"error": "Bad body size"})
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return self._send_json(400, {"error": "Invalid JSON"})
+        ok, msg = store_push(payload)
+        return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
 
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.14", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.15", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -371,6 +476,11 @@ class HubHandler(BaseHTTPRequestHandler):
             if data:
                 return self._send_json(200, data)
             return self._send_json(404, {"error": err or "Player not found"})
+
+        if parsed.path == "/debug":
+            name = (qs.get("name") or ["Teiza"])[0]
+            server = (qs.get("server") or ["Nemon"])[0]
+            return self._send_json(200, debug_siel(name, server))
 
         if parsed.path == "/news":
             return self._send_json(200, {"items": fetch_official_news()})
@@ -383,5 +493,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.14 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.15 listening on port {PORT}")
     server.serve_forever()
