@@ -131,8 +131,9 @@ def _get_text(url, timeout=14):
                               headers={"Accept-Language": "en-US,en;q=0.9"})
         if r.status_code == 200:
             return r.text
-    except Exception:
-        pass
+        print(f"[WARN] HTTP {r.status_code} for {url}")
+    except Exception as e:
+        print(f"[ERROR] Failed to fetch {url}: {type(e).__name__}: {e}")
     return None
 
 
@@ -290,19 +291,31 @@ def scrape_siel_all(srv_clean, name_clean):
     """Fast scrape: returns equipment + Daevanion SUMMARY only (no board details)."""
     base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     result = {"equipment": [], "daevanion": [], "stats": {}, "divine": [], "cp": [], "profile": []}
+    
+    print(f"[SCRAPE] Starting scrape for {srv_clean}/{name_clean}")
+    
     ov_html = _get_text(base)
     overview_items, boards_meta = [], []
     if ov_html:
+        print(f"[SCRAPE] Overview HTML fetched ({len(ov_html)} chars)")
         overview_items = parse_overview_slots(ov_html)
         ov = parse_overview(ov_html)
         for k in ("stats", "divine", "cp", "profile"):
             result[k] = ov[k]
         boards_meta = ov["boards"]
+        print(f"[SCRAPE] Parsed: {len(overview_items)} items, {len(boards_meta)} boards, {len(result['stats'])} stats")
+    else:
+        print(f"[SCRAPE] Failed to fetch overview HTML")
+    
     gear_html = _get_text(base + "/gear", timeout=16)
     gear_cards = parse_it_cards(gear_html) if gear_html else []
     result["equipment"] = merge_gear(overview_items, gear_cards)
+    print(f"[SCRAPE] Gear: {len(gear_cards)} cards, {len(result['equipment'])} merged items")
+    
     # ΜΟΝΟ τα βασικά metadata των boards (χωρίς details) → γρήγορο!
     result["daevanion"] = [{"name": b["name"], "id": b["id"], "unlocked": b["unlocked"], "total": b["total"]} for b in boards_meta]
+    print(f"[SCRAPE] Daevanion: {len(result['daevanion'])} boards (summary only)")
+    
     return result
 
 
@@ -310,13 +323,18 @@ def scrape_daevanion_board_details(srv_clean, name_clean, board_id):
     """Scrapes ONLY the details of a specific Daevanion board (on-demand)."""
     base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     url = f"{base}/daevanion?board={board_id}"
+    print(f"[DAEV-DETAIL] Fetching board {board_id} for {srv_clean}/{name_clean}")
     page = _get_text(url, timeout=14)
     if not page:
+        print(f"[DAEV-DETAIL] Failed to fetch board page")
         return None
     parsed = parse_daevanion_boards(page)
     if not parsed:
+        print(f"[DAEV-DETAIL] No boards parsed from page")
         return None
-    return parsed[0] if len(parsed) == 1 else next((b for b in parsed if str(board_id) in str(b)), parsed[0])
+    result = parsed[0] if len(parsed) == 1 else next((b for b in parsed if str(board_id) in str(b)), parsed[0])
+    print(f"[DAEV-DETAIL] Found board: {result.get('name')}, {result.get('unlocked')}/{result.get('total')}")
+    return result
 
 
 SCRAPED_KEYS = ("equipment", "daevanion", "stats", "divine", "cpTrend", "profile")
@@ -324,18 +342,23 @@ SCRAPED_KEYS = ("equipment", "daevanion", "stats", "divine", "cpTrend", "profile
 
 def apply_scraped(player, scraped):
     if not isinstance(scraped, dict):
+        print(f"[APPLY] Invalid scraped data: {type(scraped)}")
         return
     eq = scraped.get("equipment")
     if isinstance(eq, list) and eq:
         player["equipment"] = [x for x in eq if isinstance(x, dict)]
+        print(f"[APPLY] Applied {len(player['equipment'])} equipment items")
     dv = scraped.get("daevanion")
     if isinstance(dv, list) and dv:
         player["daevanion"] = [x for x in dv if isinstance(x, dict)]
+        print(f"[APPLY] Applied {len(player['daevanion'])} daevanion boards")
     if isinstance(scraped.get("stats"), dict) and scraped["stats"] and not player.get("stats"):
         player["stats"] = scraped["stats"]
+        print(f"[APPLY] Applied {len(player['stats'])} stats")
     for src, dst in (("divine", "divine"), ("cp", "cpTrend"), ("profile", "profile")):
         if isinstance(scraped.get(src), list) and scraped[src]:
             player[dst] = scraped[src]
+            print(f"[APPLY] Applied {len(player[dst])} {dst}")
 
 
 def normalize_player(raw_data, name, server):
@@ -422,8 +445,12 @@ def fetch_player(name, server):
         f"{SIEL_API_BASE}/{srv_id}/{name_clean}",
         f"{SIEL_API_BASE}/{srv_clean}/{name_clean}",
     ]
+    
+    print(f"\n[FETCH] Looking up {name_clean} on {srv_clean}")
+    
     for url in urls_to_try:
         try:
+            print(f"[FETCH] Trying API: {url}")
             resp = cffi_requests.get(
                 url,
                 impersonate="chrome",
@@ -434,29 +461,43 @@ def fetch_player(name, server):
                 timeout=12,
             )
             if resp.status_code == 200:
+                print(f"[FETCH] API returned 200 OK")
                 norm = normalize_player(resp.json(), name_clean, srv_clean)
                 if norm and (norm["player"]["combatPower"] > 0 or norm["player"]["itemLevel"] > 0):
                     stored = CHAR_STORE.get(key) or {}
                     stored_pl = stored.get("player") or {}
                     fresh = (time.time() - stored.get("pushed_at", 0)) < PUSH_FRESH_SECS and bool(stored_pl.get("equipment"))
+                    
                     if fresh:
+                        print(f"[FETCH] Using fresh cached data (pushed {(time.time() - stored.get('pushed_at', 0)):.0f}s ago)")
                         for k in SCRAPED_KEYS:
                             if stored_pl.get(k) and (k in ("equipment", "daevanion") or not norm["player"].get(k)):
                                 norm["player"][k] = stored_pl[k]
                     else:
-                        apply_scraped(norm["player"], scrape_siel_all(srv_clean, name_clean))
+                        print(f"[FETCH] Cache stale or empty, scraping fresh data...")
+                        scraped = scrape_siel_all(srv_clean, name_clean)
+                        apply_scraped(norm["player"], scraped)
                         for k in SCRAPED_KEYS:
                             if not norm["player"].get(k) and stored_pl.get(k):
                                 norm["player"][k] = stored_pl[k]
+                    
                     if stored.get("pushed_at"):
                         norm["pushed_at"] = stored["pushed_at"]
                     CHAR_STORE[key] = norm
+                    
+                    print(f"[FETCH] Returning: {len(norm['player'].get('equipment', []))} items, {len(norm['player'].get('daevanion', []))} boards, {len(norm['player'].get('stats', {}))} stats")
                     return norm, None
             elif resp.status_code == 404:
+                print(f"[FETCH] Player not found (404)")
                 return None, f"Player '{name_clean}' not found on {srv_clean.capitalize()}"
-        except Exception:
+            else:
+                print(f"[FETCH] API returned {resp.status_code}")
+        except Exception as e:
+            print(f"[FETCH] Error: {type(e).__name__}: {e}")
             continue
+    
     if key in CHAR_STORE:
+        print(f"[FETCH] Returning stale cached data")
         return CHAR_STORE[key], None
     return None, f"Siel.tools rate-limited or '{name_clean}' unavailable on {srv_clean.capitalize()}"
 
@@ -591,7 +632,6 @@ class HubHandler(BaseHTTPRequestHandler):
                 return self._send_json(200, data)
             return self._send_json(404, {"error": err or "Player not found"})
 
-        # ΝΕΟ ENDPOINT: On-demand Daevanion board details
         if parsed.path == "/daevanion_details":
             name = (qs.get("name") or [""])[0]
             server = (qs.get("server") or ["Nemon"])[0]
@@ -625,4 +665,5 @@ class HubHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
     print(f"AION DAEVA HUB Backend v0.0.18 listening on port {PORT}")
+    print(f"Debug endpoint: http://localhost:{PORT}/debug?name=Teiza&server=Nemon")
     server.serve_forever()
