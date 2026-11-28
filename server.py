@@ -1,5 +1,6 @@
 import html as html_lib
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import time
@@ -23,6 +24,7 @@ SERVER_IDS = {
 }
 
 SLOT_NAMES = {
+    "wings": "Wings", "pet": "Pet",
     "1": "Main Hand", "2": "Off Hand", "3": "Helmet", "4": "Pauldrons",
     "5": "Breastplate", "6": "Greaves", "7": "Gloves", "8": "Boots",
     "10": "Necklace", "11": "Earring L", "12": "Earring R",
@@ -32,6 +34,7 @@ SLOT_NAMES = {
 }
 
 GRADE_MAP = {
+    "common": "Common",
     "mythic": "Mythic", "ultimate": "Ultimate", "eternal": "Eternal",
     "legend": "Legendary", "unique": "Unique", "fabled": "Fabled",
     "heroic": "Heroic", "rare": "Rare", "special": "Special",
@@ -140,89 +143,117 @@ def parse_it_cards(gear_html):
     return cards
 
 
-def scrape_siel_gear_page(srv_clean, name_clean):
-    """Combines overview slot icons/order with detailed <div class="it"> cards from /gear."""
-    overview_items = []
-    ov_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
+def _get_text(url, timeout=14):
     try:
-        ov_resp = cffi_requests.get(ov_url, impersonate="chrome", timeout=12)
-        if ov_resp.status_code == 200:
-            slot_links = re.findall(
-                r'<a[^>]+class="slot\s+([^"]*)"[^>]+title="([^"]*)"[^>]+href="[^"]*#slot-(\d+)"[^>]*>(.*?)</a>',
-                ov_resp.text,
-                flags=re.I | re.S,
-            )
-            for cls_str, title_attr, slot_id, inner in slot_links:
-                img_m = re.search(r'<img[^>]+src="([^"]+)"', inner, flags=re.I)
-                enc_m = re.search(r'<b>\s*\+?(\d+)\s*</b>', inner, flags=re.I)
-                grade = "Unique"
-                for g_key, g_name in GRADE_MAP.items():
-                    if g_key in cls_str.lower():
-                        grade = g_name
-                        break
-                clean_title = re.sub(r"\s*\+\d+\s*$", "", html_lib.unescape(title_attr)).strip()
-                overview_items.append({
-                    "id": slot_id,
-                    "slot": SLOT_NAMES.get(slot_id, f"Slot {slot_id}"),
-                    "name": clean_title or SLOT_NAMES.get(slot_id, f"Item {slot_id}"),
-                    "icon": img_m.group(1) if img_m else "",
-                    "rarity": grade,
-                    "enchant": int(enc_m.group(1)) if enc_m else None,
-                    "stats": [],
-                    "passives": [],
-                    "actives": [],
-                })
+        r = cffi_requests.get(url, impersonate="chrome", timeout=timeout,
+                              headers={"Accept-Language": "en-US,en;q=0.9"})
+        if r.status_code == 200:
+            return r.text
     except Exception:
         pass
+    return None
 
-    gear_cards = []
-    gear_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"
-    try:
-        g_resp = cffi_requests.get(gear_url, impersonate="chrome", timeout=14)
-        if g_resp.status_code == 200:
-            gear_cards = parse_it_cards(g_resp.text)
-    except Exception:
-        pass
 
+def _grade_of(cls_str):
+    low = (cls_str or "").lower()
+    for g_key, g_name in GRADE_MAP.items():
+        if g_key in low:
+            return g_name
+    return "Unique"
+
+
+def parse_overview_slots(page_html):
+    """Equipment icons / names / enchant levels from the Siel.tools overview 'doll'."""
+    items = []
+    pattern = r'<a[^>]+class="slot\s+([^"]*)"[^>]+title="([^"]*)"[^>]+href="[^"]*#(?:slot-)?(\d+|wings|pet)"[^>]*>(.*?)</a>'
+    for cls_str, title_attr, slot_id, inner in re.findall(pattern, page_html, flags=re.I | re.S):
+        img_m = re.search(r'<img[^>]+src="([^"]+)"', inner, flags=re.I)
+        enc_m = re.search(r'<b>\s*\+?(\d+)\s*</b>', inner, flags=re.I)
+        clean_title = re.sub(r"\s*\+\d+\s*$", "", html_lib.unescape(title_attr)).strip()
+        items.append({
+            "id": slot_id,
+            "slot": SLOT_NAMES.get(slot_id, f"Slot {slot_id}"),
+            "name": clean_title or SLOT_NAMES.get(slot_id, f"Item {slot_id}"),
+            "icon": img_m.group(1) if img_m else "",
+            "rarity": _grade_of(cls_str),
+            "enchant": int(enc_m.group(1)) if enc_m else None,
+            "stats": [], "passives": [], "actives": [],
+        })
+    return items
+
+
+def merge_gear(overview_items, gear_cards):
+    """Adds the detailed /gear cards (stats, stones, skills) to the overview slots."""
     if not overview_items:
         for idx, c in enumerate(gear_cards, start=1):
             c["id"] = str(idx)
         return gear_cards
+    used = set()
 
-    # Merge parsed <div class="it"> details into overview items by matching name & enchant
-    used_cards = set()
+    def pick(ov):
+        cands = [i for i, gc in enumerate(gear_cards) if i not in used and gc["name"].lower() == ov["name"].lower()]
+        for i in cands:
+            if gear_cards[i]["enchant"] == ov["enchant"]:
+                return i
+        return cands[0] if cands else None
+
     for ov in overview_items:
-        best_idx = None
-        for idx, gc in enumerate(gear_cards):
-            if idx in used_cards:
-                continue
-            if gc["name"].lower() == ov["name"].lower():
-                if ov["enchant"] is None or gc["enchant"] == ov["enchant"]:
-                    best_idx = idx
-                    break
-                if best_idx is None:
-                    best_idx = idx
-        if best_idx is not None:
-            used_cards.add(best_idx)
-            gc = gear_cards[best_idx]
-            ov["stats"] = gc["stats"]
-            ov["passives"] = gc["passives"]
-            ov["actives"] = gc["actives"]
-            if not ov["icon"] and gc["icon"]:
-                ov["icon"] = gc["icon"]
-            if ov["enchant"] is None:
-                ov["enchant"] = gc["enchant"]
-
-    # Append any extra items from /gear not listed in overview
+        idx = pick(ov)
+        if idx is None:
+            continue
+        used.add(idx)
+        gc = gear_cards[idx]
+        ov["stats"], ov["passives"], ov["actives"] = gc["stats"], gc["passives"], gc["actives"]
+        if not ov["icon"] and gc["icon"]:
+            ov["icon"] = gc["icon"]
+        if ov["enchant"] is None:
+            ov["enchant"] = gc["enchant"]
     for idx, gc in enumerate(gear_cards):
-        if idx not in used_cards:
+        if idx not in used:
             gc["id"] = str(100 + idx)
             overview_items.append(gc)
-
     return overview_items
 
 
-DAEV_PATHS = ["daevanion", "boards", "daevanion-boards", ""]  # "" = the character overview page
+def _section(page_html, cls):
+    m = re.search(rf'<section[^>]+class="[^"]*\b{cls}\b[^"]*"[^>]*>(.*?)</section>', page_html, flags=re.I | re.S)
+    return m.group(1) if m else ""
+
+
+def parse_overview(page_html):
+    """Main stats, divine powers, combat power trend, profile rows and Daevanion board list."""
+    out = {"stats": {}, "divine": [], "cp": [], "profile": [], "boards": []}
+
+    sec = _section(page_html, "ov-stats")
+    if sec:
+        main, _, divine = sec.partition("win-sub")
+        for k, v in re.findall(r'<span class="k">([^<]+)</span>\s*<b[^>]*>([^<]+)</b>', main, flags=re.I):
+            v = clean_text(v)
+            out["stats"][clean_text(k)] = int(v) if v.isdigit() else v
+        for title, val in re.findall(r'<div class="r" title="([^"]+)">.*?<b>([^<]+)</b>\s*</div>', divine, flags=re.I | re.S):
+            title = html_lib.unescape(title)
+            mm = re.match(r"(.+?)\s*\[(.+?)\]", title)
+            out["divine"].append({
+                "name": mm.group(1) if mm else title,
+                "lord": mm.group(2) if mm else "",
+                "value": clean_text(val),
+            })
+
+    sec = _section(page_html, "ov-cp")
+    for k, v in re.findall(r'<span class="k">([^<]+)</span>\s*<b[^>]*>([^<]+)</b>', sec, flags=re.I):
+        out["cp"].append({"label": clean_text(k), "value": clean_text(v)})
+
+    sec = _section(page_html, "ov-profile")
+    for k, v in re.findall(r'<(?:div|a)\b[^>]*class="r"[^>]*>\s*<span>([^<]+)</span>\s*<b[^>]*>(.*?)</b>\s*</(?:div|a)>', sec, flags=re.I | re.S):
+        out["profile"].append({"label": clean_text(k), "value": clean_text(v)})
+
+    sec = _section(page_html, "ov-dae")
+    for bid, nm, c, t in re.findall(
+        r'<a\b[^>]*href="[^"]*board=(\d+)[^"]*"[^>]*>\s*<span class="n[^"]*">([^<]+)</span>\s*<span class="c[^"]*">(\d+)\s*<small>\s*/\s*(\d+)\s*</small>',
+        sec, flags=re.I,
+    ):
+        out["boards"].append({"id": bid, "name": clean_text(nm), "unlocked": int(c), "total": int(t)})
+    return out
 
 
 def _num_tail(text):
@@ -239,16 +270,14 @@ def _fmt_num(v, pct):
 
 
 def parse_daevanion_boards(page_html):
-    """Parses every <div class="dae-grid"> board on a Siel.tools page.
-    Open nodes carry class "node open"; the start node's title is '<Board> - Start'."""
+    """Parses every <div class="dae-grid"> board on a page. Open nodes have class "node open";
+    the start node's title is '<Board> - Start'. Returns aggregated skill levels and stats."""
     boards = []
     chunks = re.split(r'<div[^>]+class="[^"]*\bdae-grid\b[^"]*"[^>]*>', page_html, flags=re.I)
     for idx, chunk in enumerate(chunks[1:], start=1):
-        total = 0
-        unlocked = 0
+        total = unlocked = 0
         name = ""
-        skills = {}
-        stats = {}
+        skills, stats = {}, {}
         for attrs in re.findall(r"<button\b([^>]*)>", chunk, flags=re.I):
             cls_m = re.search(r'class="([^"]*)"', attrs, flags=re.I)
             tokens = cls_m.group(1).split() if cls_m else []
@@ -287,19 +316,65 @@ def parse_daevanion_boards(page_html):
     return boards
 
 
-def scrape_siel_daevanion(srv_clean, name_clean):
-    """Tries the likely Siel.tools pages until one contains Daevanion boards."""
-    for path in DAEV_PATHS:
-        url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}" + (f"/{path}" if path else "")
+def scrape_siel_all(srv_clean, name_clean):
+    """One call = everything the extension shows beyond the basic API data:
+    equipment (+details), all Daevanion boards (+bonuses), main stats, divine powers,
+    combat power trend and profile rows."""
+    base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
+    result = {"equipment": [], "daevanion": [], "stats": {}, "divine": [], "cp": [], "profile": []}
+
+    ov_html = _get_text(base)
+    overview_items, boards_meta = [], []
+    if ov_html:
+        overview_items = parse_overview_slots(ov_html)
+        ov = parse_overview(ov_html)
+        for k in ("stats", "divine", "cp", "profile"):
+            result[k] = ov[k]
+        boards_meta = ov["boards"]
+
+    gear_html = _get_text(base + "/gear", timeout=16)
+    gear_cards = parse_it_cards(gear_html) if gear_html else []
+    result["equipment"] = merge_gear(overview_items, gear_cards)
+
+    if boards_meta:
+        def load(b):
+            page = _get_text(f"{base}/daevanion?board={b['id']}")
+            parsed = parse_daevanion_boards(page) if page else []
+            detail = next((x for x in parsed if x["name"].lower() == b["name"].lower()), parsed[0] if parsed else {})
+            return {
+                "name": b["name"], "unlocked": b["unlocked"], "total": b["total"],
+                "skills": detail.get("skills", []), "stats": detail.get("stats", []),
+            }
         try:
-            resp = cffi_requests.get(url, impersonate="chrome", timeout=14)
-            if resp.status_code == 200:
-                boards = parse_daevanion_boards(resp.text)
-                if boards:
-                    return boards
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                result["daevanion"] = list(ex.map(load, boards_meta))
         except Exception:
-            continue
-    return []
+            result["daevanion"] = [{"name": b["name"], "unlocked": b["unlocked"], "total": b["total"], "skills": [], "stats": []} for b in boards_meta]
+    else:
+        page = _get_text(base + "/daevanion")
+        result["daevanion"] = parse_daevanion_boards(page) if page else []
+    return result
+
+
+
+SCRAPED_KEYS = ("equipment", "daevanion", "stats", "divine", "cpTrend", "profile")
+
+
+def apply_scraped(player, scraped):
+    """Copies scraped Siel.tools data into the normalized player dict."""
+    if not isinstance(scraped, dict):
+        return
+    eq = scraped.get("equipment")
+    if isinstance(eq, list) and eq:
+        player["equipment"] = [x for x in eq if isinstance(x, dict)]
+    dv = scraped.get("daevanion")
+    if isinstance(dv, list) and dv:
+        player["daevanion"] = [x for x in dv if isinstance(x, dict)]
+    if isinstance(scraped.get("stats"), dict) and scraped["stats"] and not player.get("stats"):
+        player["stats"] = scraped["stats"]
+    for src, dst in (("divine", "divine"), ("cp", "cpTrend"), ("profile", "profile")):
+        if isinstance(scraped.get(src), list) and scraped[src]:
+            player[dst] = scraped[src]
 
 
 def normalize_player(raw_data, name, server):
@@ -353,7 +428,7 @@ def normalize_player(raw_data, name, server):
 
 
 def store_push(payload):
-    """Stores data pushed by the local Bridge (residential IP, includes equipment)."""
+    """Stores data pushed by the local Bridge (residential IP)."""
     if not isinstance(payload, dict):
         return False, "Invalid payload"
     name = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("name", ""))).strip()
@@ -364,24 +439,18 @@ def store_push(payload):
     if not norm:
         return False, "Unrecognised player data"
     key = f"{srv}:{name.lower()}"
-    eq = payload.get("equipment")
-    if isinstance(eq, list):
-        eq = [x for x in eq if isinstance(x, dict)]
-    else:
-        eq = []
     prev_pl = (CHAR_STORE.get(key) or {}).get("player") or {}
-    if not eq:  # keep previous equipment if this push has none
-        eq = prev_pl.get("equipment") or []
-    norm["player"]["equipment"] = eq
-    dv = payload.get("daevanion")
-    dv = [x for x in dv if isinstance(x, dict)] if isinstance(dv, list) else []
-    if dv:
-        norm["player"]["daevanion"] = dv
-    elif not norm["player"]["daevanion"]:
-        norm["player"]["daevanion"] = prev_pl.get("daevanion") or []
+    scraped = payload.get("scraped")
+    if not isinstance(scraped, dict):  # older Bridge versions
+        scraped = {"equipment": payload.get("equipment"), "daevanion": payload.get("daevanion")}
+    apply_scraped(norm["player"], scraped)
+    for k in SCRAPED_KEYS:  # keep previous values for anything this push did not contain
+        if not norm["player"].get(k) and prev_pl.get(k):
+            norm["player"][k] = prev_pl[k]
     norm["pushed_at"] = time.time()
     CHAR_STORE[key] = norm
-    return True, f"stored {len(eq)} items, {len(norm['player']['daevanion'])} boards"
+    p = norm["player"]
+    return True, f"stored {len(p.get('equipment') or [])} items, {len(p.get('daevanion') or [])} boards, {len(p.get('stats') or {})} stats"
 
 
 def fetch_player(name, server):
@@ -414,21 +483,16 @@ def fetch_player(name, server):
                 if norm and (norm["player"]["combatPower"] > 0 or norm["player"]["itemLevel"] > 0):
                     stored = CHAR_STORE.get(key) or {}
                     stored_pl = stored.get("player") or {}
-                    stored_eq = stored_pl.get("equipment") or []
-                    stored_daev = stored_pl.get("daevanion") or []
-                    fresh = (time.time() - stored.get("pushed_at", 0)) < PUSH_FRESH_SECS
-                    if fresh and stored_eq:
-                        equipment = stored_eq
+                    fresh = (time.time() - stored.get("pushed_at", 0)) < PUSH_FRESH_SECS and bool(stored_pl.get("equipment"))
+                    if fresh:
+                        for k in SCRAPED_KEYS:
+                            if stored_pl.get(k) and (k in ("equipment", "daevanion") or not norm["player"].get(k)):
+                                norm["player"][k] = stored_pl[k]
                     else:
-                        equipment = scrape_siel_gear_page(srv_clean, name_clean) or stored_eq
-                    norm["player"]["equipment"] = equipment
-                    if norm["player"]["daevanion"]:
-                        daev = norm["player"]["daevanion"]
-                    elif fresh and stored_daev:
-                        daev = stored_daev
-                    else:
-                        daev = scrape_siel_daevanion(srv_clean, name_clean) or stored_daev
-                    norm["player"]["daevanion"] = daev
+                        apply_scraped(norm["player"], scrape_siel_all(srv_clean, name_clean))
+                        for k in SCRAPED_KEYS:  # fall back to older data for anything still empty
+                            if not norm["player"].get(k) and stored_pl.get(k):
+                                norm["player"][k] = stored_pl[k]
                     if stored.get("pushed_at"):
                         norm["pushed_at"] = stored["pushed_at"]
                     CHAR_STORE[key] = norm
@@ -455,8 +519,7 @@ def debug_siel(name, server):
     targets = [
         ("overview_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"),
         ("gear_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"),
-        ("daevanion_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion"),
-        ("boards_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/boards"),
+        ("daevanion_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board=31"),
         ("api_player", f"{SIEL_API_BASE}/{srv_id}/{name_clean}"),
         ("api_gear", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/gear"),
         ("api_equipment", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/equipment"),
@@ -475,6 +538,8 @@ def debug_siel(name, server):
                 entry["slot_links"] = len(re.findall(r'class="slot\s', body, flags=re.I))
                 entry["it_cards"] = len(re.findall(r'class="it[\s"]', body, flags=re.I))
                 entry["dae_grids"] = len(re.findall(r'dae-grid', body))
+                entry["has_ov_stats"] = "ov-stats" in body
+                entry["gauge_boards"] = len(re.findall(r'daevanion\?board=\d+', body))
                 entry["it_name_spans"] = len(re.findall(r'it-name', body, flags=re.I))
                 entry["has_script_root"] = bool(re.search(r'id="(root|app|__next|__nuxt)"', body, flags=re.I))
                 entry["snippet"] = clean_text(body[:600]) if r.status_code != 200 else body[:800]
@@ -567,7 +632,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.16", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.17", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -593,5 +658,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.16 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.17 listening on port {PORT}")
     server.serve_forever()
