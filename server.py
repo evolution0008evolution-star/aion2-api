@@ -222,6 +222,86 @@ def scrape_siel_gear_page(srv_clean, name_clean):
     return overview_items
 
 
+DAEV_PATHS = ["daevanion", "boards", "daevanion-boards", ""]  # "" = the character overview page
+
+
+def _num_tail(text):
+    """Splits 'Attack Bonus +3' / 'Combat Speed +1.5%' into ('Attack Bonus', 3.0, '')."""
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*(%?)\s*$", text)
+    if not m:
+        return text.strip(), None, ""
+    return text[:m.start()].strip(), float(m.group(1)), m.group(2)
+
+
+def _fmt_num(v, pct):
+    s = f"{int(v)}" if float(v).is_integer() else f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"+{s}{pct}" if v >= 0 else f"{s}{pct}"
+
+
+def parse_daevanion_boards(page_html):
+    """Parses every <div class="dae-grid"> board on a Siel.tools page.
+    Open nodes carry class "node open"; the start node's title is '<Board> - Start'."""
+    boards = []
+    chunks = re.split(r'<div[^>]+class="[^"]*\bdae-grid\b[^"]*"[^>]*>', page_html, flags=re.I)
+    for idx, chunk in enumerate(chunks[1:], start=1):
+        total = 0
+        unlocked = 0
+        name = ""
+        skills = {}
+        stats = {}
+        for attrs in re.findall(r"<button\b([^>]*)>", chunk, flags=re.I):
+            cls_m = re.search(r'class="([^"]*)"', attrs, flags=re.I)
+            tokens = cls_m.group(1).split() if cls_m else []
+            if "node" not in tokens:
+                continue
+            title_m = re.search(r'title="([^"]*)"', attrs, flags=re.I)
+            title = html_lib.unescape(title_m.group(1)) if title_m else ""
+            total += 1
+            is_open = "open" in tokens
+            if "start" in tokens:
+                name = re.sub(r"\s*-\s*Start\s*$", "", title, flags=re.I).strip() or name
+            if not is_open:
+                continue
+            unlocked += 1
+            if "start" in tokens:
+                continue
+            label, _, desc = title.partition(": ")
+            key, val, pct = _num_tail(desc or label)
+            if val is None:
+                continue
+            if label.lower().startswith("skill level up"):
+                sk_name = label.split(" - ", 1)[1].strip() if " - " in label else key
+                skills[sk_name] = skills.get(sk_name, 0) + val
+            else:
+                k = (key or label, pct)
+                stats[k] = stats.get(k, 0) + val
+        if total == 0:
+            continue
+        boards.append({
+            "name": name or f"Board {idx}",
+            "unlocked": unlocked,
+            "total": total,
+            "skills": [{"name": n, "value": f"+{int(v)}"} for n, v in sorted(skills.items())],
+            "stats": [{"name": k[0], "value": _fmt_num(v, k[1])} for k, v in sorted(stats.items())],
+        })
+    return boards
+
+
+def scrape_siel_daevanion(srv_clean, name_clean):
+    """Tries the likely Siel.tools pages until one contains Daevanion boards."""
+    for path in DAEV_PATHS:
+        url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}" + (f"/{path}" if path else "")
+        try:
+            resp = cffi_requests.get(url, impersonate="chrome", timeout=14)
+            if resp.status_code == 200:
+                boards = parse_daevanion_boards(resp.text)
+                if boards:
+                    return boards
+        except Exception:
+            continue
+    return []
+
+
 def normalize_player(raw_data, name, server):
     if not isinstance(raw_data, dict):
         return None
@@ -289,12 +369,19 @@ def store_push(payload):
         eq = [x for x in eq if isinstance(x, dict)]
     else:
         eq = []
+    prev_pl = (CHAR_STORE.get(key) or {}).get("player") or {}
     if not eq:  # keep previous equipment if this push has none
-        eq = ((CHAR_STORE.get(key) or {}).get("player") or {}).get("equipment") or []
+        eq = prev_pl.get("equipment") or []
     norm["player"]["equipment"] = eq
+    dv = payload.get("daevanion")
+    dv = [x for x in dv if isinstance(x, dict)] if isinstance(dv, list) else []
+    if dv:
+        norm["player"]["daevanion"] = dv
+    elif not norm["player"]["daevanion"]:
+        norm["player"]["daevanion"] = prev_pl.get("daevanion") or []
     norm["pushed_at"] = time.time()
     CHAR_STORE[key] = norm
-    return True, f"stored {len(eq)} items"
+    return True, f"stored {len(eq)} items, {len(norm['player']['daevanion'])} boards"
 
 
 def fetch_player(name, server):
@@ -326,14 +413,24 @@ def fetch_player(name, server):
                 norm = normalize_player(resp.json(), name_clean, srv_clean)
                 if norm and (norm["player"]["combatPower"] > 0 or norm["player"]["itemLevel"] > 0):
                     stored = CHAR_STORE.get(key) or {}
-                    stored_eq = (stored.get("player") or {}).get("equipment") or []
-                    fresh = bool(stored_eq) and (time.time() - stored.get("pushed_at", 0) < PUSH_FRESH_SECS)
-                    if fresh:
+                    stored_pl = stored.get("player") or {}
+                    stored_eq = stored_pl.get("equipment") or []
+                    stored_daev = stored_pl.get("daevanion") or []
+                    fresh = (time.time() - stored.get("pushed_at", 0)) < PUSH_FRESH_SECS
+                    if fresh and stored_eq:
                         equipment = stored_eq
-                        norm["pushed_at"] = stored.get("pushed_at")
                     else:
                         equipment = scrape_siel_gear_page(srv_clean, name_clean) or stored_eq
                     norm["player"]["equipment"] = equipment
+                    if norm["player"]["daevanion"]:
+                        daev = norm["player"]["daevanion"]
+                    elif fresh and stored_daev:
+                        daev = stored_daev
+                    else:
+                        daev = scrape_siel_daevanion(srv_clean, name_clean) or stored_daev
+                    norm["player"]["daevanion"] = daev
+                    if stored.get("pushed_at"):
+                        norm["pushed_at"] = stored["pushed_at"]
                     CHAR_STORE[key] = norm
                     return norm, None
             elif resp.status_code == 404:
@@ -358,6 +455,8 @@ def debug_siel(name, server):
     targets = [
         ("overview_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"),
         ("gear_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"),
+        ("daevanion_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion"),
+        ("boards_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/boards"),
         ("api_player", f"{SIEL_API_BASE}/{srv_id}/{name_clean}"),
         ("api_gear", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/gear"),
         ("api_equipment", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/equipment"),
@@ -375,6 +474,7 @@ def debug_siel(name, server):
             if label.endswith("_html"):
                 entry["slot_links"] = len(re.findall(r'class="slot\s', body, flags=re.I))
                 entry["it_cards"] = len(re.findall(r'class="it[\s"]', body, flags=re.I))
+                entry["dae_grids"] = len(re.findall(r'dae-grid', body))
                 entry["it_name_spans"] = len(re.findall(r'it-name', body, flags=re.I))
                 entry["has_script_root"] = bool(re.search(r'id="(root|app|__next|__nuxt)"', body, flags=re.I))
                 entry["snippet"] = clean_text(body[:600]) if r.status_code != 200 else body[:800]
@@ -467,7 +567,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.15", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.16", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -493,5 +593,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.15 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.16 listening on port {PORT}")
     server.serve_forever()
