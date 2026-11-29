@@ -311,6 +311,11 @@ def parse_daevanion_boards(page_html):
             if is_start:
                 name = re.sub(r"\s*-\s*Start\s*$", "", title, flags=re.I).strip() or name
             area_m = re.search(r"grid-area:\s*(\d+)\s*/\s*(\d+)", attrs, flags=re.I)
+            if not area_m:
+                gr = re.search(r"grid-row(?:-start)?:\s*(\d+)", attrs, flags=re.I)
+                gc = re.search(r"grid-column(?:-start)?:\s*(\d+)", attrs, flags=re.I)
+                if gr and gc:
+                    area_m = re.match(r"(\d+)/(\d+)", f"{gr.group(1)}/{gc.group(1)}")
             icon_m = re.search(r"board_icon_([a-z0-9_]+)\.png", inner, flags=re.I)
             icon = icon_m.group(1).lower() if icon_m else ""
             kind_m = re.match(r"([a-z0-9]+)", icon)
@@ -411,7 +416,7 @@ def fetch_equipment_details(srv_clean, name_clean, overview=None):
 def fetch_board(srv_clean, name_clean, board_id, name_hint="", timeout=14):
     """Slow part: one Daevanion board page with its full node layout."""
     page = _get_text(f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board={board_id}", timeout=timeout)
-    parsed = parse_daevanion_boards(page) if page else []
+    parsed = [x for x in (parse_daevanion_boards(page) if page else []) if x.get("nodes")]
     if not parsed:
         return None
     pick = next((x for x in parsed if name_hint and x["name"].lower() == name_hint.lower()), parsed[0])
