@@ -266,6 +266,16 @@ def parse_overview(page_html):
         sec, flags=re.I,
     ):
         out["boards"].append({"id": bid, "name": clean_text(nm), "unlocked": int(c), "total": int(t)})
+    if not out["boards"]:
+        # Siel.tools now ships the board list inside the Next.js data payload.
+        flat = page_html.replace('\\"', '"')
+        for m in re.finditer(r'daevanion\?board=(\d+)"', flat):
+            bid = m.group(1)
+            seg = flat[m.end():m.end() + 500]
+            nm = re.search(r'"className":"n[^"]*","children":"([^"]+)"', seg)
+            ct = re.search(r'"className":"c[^"]*","children":\[(\d+),\["\$","small",null,\{"children":\[" / ",(\d+)\]', seg)
+            if nm and ct and not any(x["id"] == bid for x in out["boards"]):
+                out["boards"].append({"id": bid, "name": nm.group(1), "unlocked": int(ct.group(1)), "total": int(ct.group(2))})
     return out
 
 
@@ -654,8 +664,14 @@ def fetch_boards_fallback(srv_clean, name_clean):
             return fetch_board(srv_clean, name_clean, bid, timeout=8)
         except Exception:
             return None
+    ids = BOARD_IDS
+    # Board IDs differ per class (31-36, 41-46, ...): read them from the overview payload.
+    page = _get_text(f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}")
+    found = [b["id"] for b in (parse_overview(page)["boards"] if page else [])]
+    if found:
+        ids = found
     with ThreadPoolExecutor(max_workers=6) as ex:
-        return [b for b in ex.map(load, BOARD_IDS) if b]
+        return [b for b in ex.map(load, ids) if b]
 
 
 def fetch_player(name, server):
@@ -773,7 +789,8 @@ def get_board(name, server, board_id):
     board = fetch_board(srv_clean, name_clean, bid, (meta or {}).get("name", ""))
     if board:
         if meta:
-            board["name"] = meta.get("name") or board["name"]
+            if meta.get("name") and not str(meta["name"]).startswith("#"):
+                board["name"] = meta["name"]
             board["unlocked"], board["total"] = meta.get("unlocked", board["unlocked"]), meta.get("total", board["total"])
         BOARD_CACHE[(key, bid)] = (now, board)
         _trim(BOARD_CACHE)
