@@ -95,7 +95,8 @@ def parse_it_cards(gear_html):
             main_stats.insert(0, exceed)
         if meta:
             main_stats.insert(0, meta)
-        passives = extract_spans(card_html, "it-sub")
+        # Passives: it-sub + arc-sub + manastones
+        passives = extract_spans(card_html, "it-sub") + extract_spans(card_html, "arc-sub")
         stones_m = re.search(r'<div[^>]+class="[^"]*\bit-stones\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if stones_m:
             for st_tag, st_inner in re.findall(r'<span([^>]*)>(.*?)</span>', stones_m.group(1), flags=re.I | re.S):
@@ -104,6 +105,7 @@ def parse_it_cards(gear_html):
                 stone_val = clean_text(st_inner)
                 if stone_val:
                     passives.append(f"[{stone_type}] {stone_val}")
+        # Actives: it-skills + arc-skills
         actives = []
         skills_m = re.search(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if skills_m:
@@ -287,6 +289,7 @@ def parse_daevanion_boards(page_html):
 
 
 def scrape_siel_all(srv_clean, name_clean):
+    """Scrapes EVERYTHING: equipment with passives/actives, all Daevanion boards with skills/stats."""
     base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     result = {"equipment": [], "daevanion": [], "stats": {}, "divine": [], "cp": [], "profile": []}
     ov_html = _get_text(base)
@@ -300,26 +303,30 @@ def scrape_siel_all(srv_clean, name_clean):
     gear_html = _get_text(base + "/gear", timeout=16)
     gear_cards = parse_it_cards(gear_html) if gear_html else []
     result["equipment"] = merge_gear(overview_items, gear_cards)
-    result["daevanion"] = [{"name": b["name"], "id": b["id"], "unlocked": b["unlocked"], "total": b["total"]} for b in boards_meta]
-    return result
-
-
-def scrape_daevanion_board_details(srv_clean, name_clean, board_id):
-    base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
-    url = f"{base}/daevanion?board={board_id}"
-    page = _get_text(url, timeout=14)
-    if not page:
-        return None
-    parsed = parse_daevanion_boards(page)
-    if not parsed:
-        return None
-    result = None
-    for b in parsed:
-        if str(board_id) in str(b.get("id", "")) or len(parsed) == 1:
-            result = b
-            break
-    if not result:
-        result = parsed[0]
+    
+    # ΦΟΡΤΩΝΟΥΜΕ ΟΛΑ ΤΑ DAEVANION DETAILS με parallel scraping
+    if boards_meta:
+        def load(b):
+            page = _get_text(f"{base}/daevanion?board={b['id']}")
+            parsed = parse_daevanion_boards(page) if page else []
+            detail = next((x for x in parsed if x["name"].lower() == b["name"].lower()), parsed[0] if parsed else {})
+            return {
+                "id": b["id"],
+                "name": b["name"],
+                "unlocked": b["unlocked"],
+                "total": b["total"],
+                "skills": detail.get("skills", []),
+                "stats": detail.get("stats", []),
+            }
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                result["daevanion"] = list(ex.map(load, boards_meta))
+        except Exception:
+            result["daevanion"] = [{"id": b["id"], "name": b["name"], "unlocked": b["unlocked"], "total": b["total"], "skills": [], "stats": []} for b in boards_meta]
+    else:
+        page = _get_text(base + "/daevanion")
+        result["daevanion"] = parse_daevanion_boards(page) if page else []
+    
     return result
 
 
@@ -364,6 +371,8 @@ def normalize_player(raw_data, name, server):
                     "id": str(item.get("id") or item.get("boardId") or ""),
                     "unlocked": int(item.get("unlocked") or item.get("current") or 0),
                     "total": int(item.get("total") or item.get("max") or 88),
+                    "skills": item.get("skills", []),
+                    "stats": item.get("stats", []),
                 })
     elif isinstance(raw_daev, dict):
         for k, v in raw_daev.items():
@@ -373,6 +382,8 @@ def normalize_player(raw_data, name, server):
                     "id": str(v.get("id") or ""),
                     "unlocked": int(v.get("unlocked") or v.get("current") or 0),
                     "total": int(v.get("total") or v.get("max") or 88),
+                    "skills": v.get("skills", []),
+                    "stats": v.get("stats", []),
                 })
     return {
         "player": {
@@ -475,9 +486,6 @@ def debug_siel(name, server):
         ("gear_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"),
         ("daevanion_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board=31"),
         ("api_player", f"{SIEL_API_BASE}/{srv_id}/{name_clean}"),
-        ("api_gear", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/gear"),
-        ("api_equipment", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/equipment"),
-        ("api_items", f"{SIEL_API_BASE}/{srv_id}/{name_clean}/items"),
     ]
     for label, url in targets:
         entry = {"label": label, "url": url}
@@ -493,20 +501,13 @@ def debug_siel(name, server):
                 entry["it_cards"] = len(re.findall(r'class="it[\s"]', body, flags=re.I))
                 entry["dae_grids"] = len(re.findall(r'dae-grid', body))
                 entry["has_ov_stats"] = "ov-stats" in body
-                entry["gauge_boards"] = len(re.findall(r'daevanion\?board=\d+', body))
-                entry["it_name_spans"] = len(re.findall(r'it-name', body, flags=re.I))
-                entry["has_script_root"] = bool(re.search(r'id="(root|app|__next|__nuxt)"', body, flags=re.I))
-                entry["snippet"] = clean_text(body[:600]) if r.status_code != 200 else body[:800]
+                entry["it_sub_spans"] = len(re.findall(r'it-sub', body, flags=re.I))
+                entry["arc_sub_spans"] = len(re.findall(r'arc-sub', body, flags=re.I))
+                entry["it_skills"] = len(re.findall(r'it-skills', body, flags=re.I))
+                entry["arc_skills"] = len(re.findall(r'arc-skills', body, flags=re.I))
+                entry["snippet"] = body[:800]
             else:
                 entry["snippet"] = body[:500]
-                try:
-                    js = r.json()
-                    entry["json_top_keys"] = list(js.keys())[:30] if isinstance(js, dict) else f"list[{len(js)}]"
-                    pl = js.get("player") if isinstance(js, dict) else None
-                    if isinstance(pl, dict):
-                        entry["player_keys"] = list(pl.keys())[:40]
-                except Exception:
-                    pass
         except Exception as e:
             entry["error"] = f"{type(e).__name__}: {e}"
         report["checks"].append(entry)
@@ -585,7 +586,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.18", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.20", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -594,22 +595,6 @@ class HubHandler(BaseHTTPRequestHandler):
             if data:
                 return self._send_json(200, data)
             return self._send_json(404, {"error": err or "Player not found"})
-
-        if parsed.path == "/daevanion_details":
-            name = (qs.get("name") or [""])[0]
-            server = (qs.get("server") or ["Nemon"])[0]
-            board_id = (qs.get("board") or [""])[0]
-            if not name or not board_id:
-                return self._send_json(400, {"error": "Missing name or board parameter"})
-            srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
-            name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
-            try:
-                details = scrape_daevanion_board_details(srv_clean, name_clean, board_id)
-                if details:
-                    return self._send_json(200, {"board": details})
-                return self._send_json(404, {"error": "Board details not found"})
-            except Exception as e:
-                return self._send_json(500, {"error": str(e)})
 
         if parsed.path == "/debug":
             name = (qs.get("name") or ["Teiza"])[0]
@@ -627,5 +612,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.18 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.20 listening on port {PORT}")
     server.serve_forever()
