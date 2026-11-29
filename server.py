@@ -302,9 +302,12 @@ def parse_daevanion_boards(page_html):
                 continue
             title_m = re.search(r'title="([^"]*)"', attrs, flags=re.I)
             title = html_lib.unescape(title_m.group(1)) if title_m else ""
-            total += 1
             is_open = "open" in tokens
             is_start = "start" in tokens
+            # The central Start marker is drawn on the grid but Siel.tools
+            # excludes it from the displayed N/N node progress.
+            if not is_start:
+                total += 1
             if is_start:
                 name = re.sub(r"\s*-\s*Start\s*$", "", title, flags=re.I).strip() or name
             area_m = re.search(r"grid-area:\s*(\d+)\s*/\s*(\d+)", attrs, flags=re.I)
@@ -320,23 +323,50 @@ def parse_daevanion_boards(page_html):
                     "s": "start" if is_start else ("open" if is_open else "closed"),
                     "k": kind, "t": title, "i": icon,
                 })
-            if not is_open:
+            if not is_open or is_start:
                 continue
             unlocked += 1
-            if is_start:
-                continue
             label, _, desc = title.partition(": ")
             key, val, pct = _num_tail(desc or label)
             if val is None:
                 continue
             if label.lower().startswith("skill level up"):
-                sk_name = label.split(" - ", 1)[1].strip() if " - " in label else key
+                # Use the effect label after the colon (e.g. "Melee Fire"),
+                # which can differ from the node's skill-up title ("Melee Shot").
+                sk_name = key or (label.split(" - ", 1)[1].strip() if " - " in label else label)
                 skills[sk_name] = skills.get(sk_name, 0) + val
             else:
                 k = (key or label, pct)
                 stats[k] = stats.get(k, 0) + val
         if total == 0:
             continue
+
+        # Prefer Siel.tools' own Board Effect panel when present. This preserves
+        # its exact labels, ordering and displayed totals; node aggregation is
+        # retained as a fallback for older page variants.
+        count_m = re.search(r'class="dae-count">\s*(\d+)\s+of\s+(\d+)\s+nodes open', chunk, flags=re.I)
+        if count_m:
+            unlocked, total = int(count_m.group(1)), int(count_m.group(2))
+        effect_heads = list(re.finditer(r'<div class="win-sub">([^<]+)</div>', chunk, flags=re.I))
+        for head_index, head_match in enumerate(effect_heads):
+            section_start = head_match.end()
+            section_end = effect_heads[head_index + 1].start() if head_index + 1 < len(effect_heads) else chunk.find("</aside>", section_start)
+            if section_end < 0:
+                section_end = len(chunk)
+            rows_html = chunk[section_start:section_end]
+            rows = [
+                {"name": clean_text(n), "value": clean_text(v)}
+                for n, v in re.findall(
+                    r'<div class="r">\s*<span>(.*?)</span>\s*<b>(.*?)</b>\s*</div>',
+                    rows_html, flags=re.I | re.S,
+                )
+            ]
+            heading = head_match.group(1).strip().lower()
+            if heading == "stat effect" and rows:
+                stats = {(x["name"], ""): x["value"] for x in rows}
+            elif heading == "skill effect" and rows:
+                skills = {x["name"]: x["value"] for x in rows}
+
         cols = int(cols_m.group(1)) if cols_m else max([n["c"] for n in nodes] or [15])
         rows = int(rows_m.group(1)) if rows_m else max([n["r"] for n in nodes] or [15])
         boards.append({
@@ -346,8 +376,14 @@ def parse_daevanion_boards(page_html):
             "cols": cols,
             "rows": rows,
             "nodes": nodes,
-            "skills": [{"name": n, "value": f"+{int(v)}"} for n, v in sorted(skills.items())],
-            "stats": [{"name": k[0], "value": _fmt_num(v, k[1])} for k, v in sorted(stats.items())],
+            "skills": [
+                {"name": n, "value": v if isinstance(v, str) else f"+{int(v)}"}
+                for n, v in skills.items()
+            ],
+            "stats": [
+                {"name": k[0], "value": v if isinstance(v, str) else _fmt_num(v, k[1])}
+                for k, v in stats.items()
+            ],
         })
     return boards
 
@@ -452,6 +488,7 @@ def normalize_player(raw_data, name, server):
         for item in raw_daev:
             if isinstance(item, dict):
                 daev_list.append({
+                    "id": str(item.get("id") or item.get("boardId") or item.get("board_id") or ""),
                     "name": item.get("name") or item.get("boardName") or "Board",
                     "unlocked": int(item.get("unlocked") or item.get("current") or 0),
                     "total": int(item.get("total") or item.get("max") or 88),
@@ -650,8 +687,9 @@ def fetch_player(name, server):
         OVERVIEW_CACHE[key] = (now, ov)
         _trim(OVERVIEW_CACHE)
         apply_overview(pl, ov)
-    if not pl.get("daevanion"):
-        # overview unreadable (or it had no board list): try the board pages directly
+    if not pl.get("daevanion") or any(not b.get("id") for b in pl.get("daevanion", []) if isinstance(b, dict)):
+        # Overview unreadable, or API board entries omitted their IDs: discover
+        # the six actual Siel board pages so every tab can load its own grid.
         full = fetch_boards_fallback(srv_clean, name_clean)
         if full:
             for b in full:
@@ -854,7 +892,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.19", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.20", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -897,5 +935,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.19 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.20 listening on port {PORT}")
     server.serve_forever()
