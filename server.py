@@ -131,9 +131,8 @@ def _get_text(url, timeout=14):
                               headers={"Accept-Language": "en-US,en;q=0.9"})
         if r.status_code == 200:
             return r.text
-        print(f"[WARN] HTTP {r.status_code} for {url}")
-    except Exception as e:
-        print(f"[ERROR] Failed to fetch {url}: {type(e).__name__}: {e}")
+    except Exception:
+        pass
     return None
 
 
@@ -308,14 +307,11 @@ def scrape_siel_all(srv_clean, name_clean):
 def scrape_daevanion_board_details(srv_clean, name_clean, board_id):
     base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     url = f"{base}/daevanion?board={board_id}"
-    print(f"[DAEV-DETAIL] Fetching board {board_id} for {srv_clean}/{name_clean}")
     page = _get_text(url, timeout=14)
     if not page:
-        print(f"[DAEV-DETAIL] Failed to fetch board page")
         return None
     parsed = parse_daevanion_boards(page)
     if not parsed:
-        print(f"[DAEV-DETAIL] No boards parsed from page")
         return None
     result = None
     for b in parsed:
@@ -324,7 +320,6 @@ def scrape_daevanion_board_details(srv_clean, name_clean, board_id):
             break
     if not result:
         result = parsed[0]
-    print(f"[DAEV-DETAIL] Found board: {result.get('name')}, {result.get('unlocked')}/{result.get('total')}, skills={len(result.get('skills', []))}, stats={len(result.get('stats', []))}")
     return result
 
 
