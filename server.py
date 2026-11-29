@@ -1,10 +1,75 @@
+import html as html_lib
+import json
+from concurrent.futures import ThreadPoolExecutor
+import os
+import re
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+from curl_cffi import requests as cffi_requests
+
+PORT = int(os.environ.get("PORT", 10000))
+PUSH_TOKEN = os.environ.get("PUSH_TOKEN", "")
+PUSH_FRESH_SECS = 600
+SIEL_ORIGIN = "https://siel.tools"
+SIEL_API_BASE = "https://siel.tools/api/players/eu"
+NOTICE_LIST_URL = "https://aion2.plaync.com/en-us/board/notice/list"
+UPDATE_LIST_URL = "https://aion2.plaync.com/en-us/board/update/list"
+
+SERVER_IDS = {
+    "nemon": "2309", "hithanya": "2308", "siel": "2301", "israphel": "2302",
+    "nezekan": "2303", "zikel": "2304", "vaizel": "2305", "triniel": "2306",
+    "kaisinel": "2307", "lumiel": "2310", "yustiel": "2311", "marchutan": "2312",
+    "ariel": "2313", "azphel": "2314",
+}
+
+SLOT_NAMES = {
+    "wings": "Wings", "pet": "Pet",
+    "1": "Main Hand", "2": "Off Hand", "3": "Helmet", "4": "Pauldrons",
+    "5": "Breastplate", "6": "Greaves", "7": "Gloves", "8": "Boots",
+    "10": "Necklace", "11": "Earring L", "12": "Earring R",
+    "13": "Ring L", "14": "Ring R", "15": "Bracelet L", "16": "Bracelet R",
+    "17": "Belt", "19": "Cloak", "22": "Amulet", "23": "Rune L", "24": "Rune R",
+    "41": "Arcana I", "42": "Arcana II", "43": "Arcana III", "44": "Arcana IV", "45": "Arcana V",
+}
+
+GRADE_MAP = {
+    "common": "Common", "mythic": "Mythic", "ultimate": "Ultimate", "eternal": "Eternal",
+    "legend": "Legendary", "unique": "Unique", "fabled": "Fabled",
+    "heroic": "Heroic", "rare": "Rare", "special": "Special",
+}
+
+CHAR_STORE = {}
+NEWS_CACHE = {"ts": 0.0, "data": None}
+
+
+def clean_text(raw_html):
+    text = re.sub(r"<[^>]+>", " ", raw_html)
+    text = html_lib.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_spans(block_html, cls_name):
+    m = re.search(rf'<div[^>]+class="[^"]*\b{cls_name}\b[^"]*"[^>]*>(.*?)</div>', block_html, flags=re.I | re.S)
+    if not m:
+        return []
+    inner = m.group(1)
+    spans = re.findall(r'<span[^>]*>(.*?)</span>', inner, flags=re.I | re.S)
+    if not spans:
+        txt = clean_text(inner)
+        return [txt] if txt else []
+    out = []
+    for sp in spans:
+        txt = clean_text(sp)
+        if txt:
+            out.append(txt)
+    return out
+
+
 def parse_it_cards(gear_html):
-    """Parses all <div class="it">...</div> blocks from Siel.tools /gear page."""
     cards = []
-    # Split cleanly at each <div class="it"> card boundary
     chunks = re.split(r'<div\s+class="it(?:\s+[^"]*)?"\s*>', gear_html, flags=re.I)
     for chunk in chunks[1:]:
-        # Bound chunk before next major section
         card_html = re.split(r'</section>|</article>|<div\s+class="(?:doll|win|gear-sec)', chunk, maxsplit=1)[0]
         name_m = re.search(r'<(span|div)\b[^>]*class="[^"]*\bit-name\b([^"]*)"[^>]*>(.*?)</\1>', card_html, flags=re.I | re.S)
         if not name_m:
@@ -26,22 +91,18 @@ def parse_it_cards(gear_html):
         icon_m = re.search(r'<img[^>]+src="(https://assets\.playnccdn\.com/static-aion2-gamedata/resources/(?:Icon_|UT_)[^"]+)"', icon_scope, flags=re.I)
         icon = icon_m.group(1) if icon_m else ""
         
-        # Main stats (it-main or arc-main)
         main_stats = extract_spans(card_html, "it-main") + extract_spans(card_html, "arc-main")
         if exceed:
             main_stats.insert(0, exceed)
         if meta:
             main_stats.insert(0, meta)
             
-        # Sub stats + Magic Stones (it-sub + arc-sub + arcana-sub + it-stones -> Passives)
-        passives = extract_spans(card_html, "it-sub") + extract_spans(card_html, "arc-sub") + extract_spans(card_html, "arcana-sub")
-        
-        # FALLBACK για Arcana: Αν δεν βρέθηκε τίποτα, ψάξε οποιοδήποτε div έχει 'sub', 'stat', 'option' ή 'effect'
+        # FIX: Προσθήκη arc-sub και fallback για Arcana passives
+        passives = extract_spans(card_html, "it-sub") + extract_spans(card_html, "arc-sub")
         if not passives:
             alt_passives = []
             for cls in ["sub", "stat", "option", "effect"]:
                 alt_passives.extend(extract_spans(card_html, cls))
-            # Deduplicate while preserving order
             seen = set()
             unique_passives = []
             for p in alt_passives:
@@ -49,7 +110,7 @@ def parse_it_cards(gear_html):
                     seen.add(p)
                     unique_passives.append(p)
             passives = unique_passives
-
+            
         stones_m = re.search(r'<div[^>]+class="[^"]*\bit-stones\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if stones_m:
             for st_tag, st_inner in re.findall(r'<span([^>]*)>(.*?)</span>', stones_m.group(1), flags=re.I | re.S):
@@ -59,7 +120,6 @@ def parse_it_cards(gear_html):
                 if stone_val:
                     passives.append(f"[{stone_type}] {stone_val}")
                     
-        # Skills (it-skills or arc-skills -> Actives)
         actives = []
         skills_m = re.search(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if skills_m:
@@ -80,3 +140,487 @@ def parse_it_cards(gear_html):
             "actives": actives,
         })
     return cards
+
+
+def _get_text(url, timeout=14):
+    try:
+        r = cffi_requests.get(url, impersonate="chrome", timeout=timeout, headers={"Accept-Language": "en-US,en;q=0.9"})
+        if r.status_code == 200:
+            return r.text
+    except Exception:
+        pass
+    return None
+
+
+def _grade_of(cls_str):
+    low = (cls_str or "").lower()
+    for g_key, g_name in GRADE_MAP.items():
+        if g_key in low:
+            return g_name
+    return "Unique"
+
+
+def parse_overview_slots(page_html):
+    items = []
+    pattern = r'<a[^>]+class="slot\s+([^"]*)"[^>]+title="([^"]*)"[^>]+href="[^"]*#(?:slot-)?(\d+|wings|pet)"[^>]*>(.*?)</a>'
+    for cls_str, title_attr, slot_id, inner in re.findall(pattern, page_html, flags=re.I | re.S):
+        img_m = re.search(r'<img[^>]+src="([^"]+)"', inner, flags=re.I)
+        enc_m = re.search(r'<b>\s*\+?(\d+)\s*</b>', inner, flags=re.I)
+        clean_title = re.sub(r"\s*\+\d+\s*$", "", html_lib.unescape(title_attr)).strip()
+        items.append({
+            "id": slot_id,
+            "slot": SLOT_NAMES.get(slot_id, f"Slot {slot_id}"),
+            "name": clean_title or SLOT_NAMES.get(slot_id, f"Item {slot_id}"),
+            "icon": img_m.group(1) if img_m else "",
+            "rarity": _grade_of(cls_str),
+            "enchant": int(enc_m.group(1)) if enc_m else None,
+            "stats": [], "passives": [], "actives": [],
+        })
+    return items
+
+
+def merge_gear(overview_items, gear_cards):
+    if not overview_items:
+        for idx, c in enumerate(gear_cards, start=1):
+            c["id"] = str(idx)
+        return gear_cards
+    used = set()
+    def pick(ov):
+        cands = [i for i, gc in enumerate(gear_cards) if i not in used and gc["name"].lower() == ov["name"].lower()]
+        for i in cands:
+            if gear_cards[i]["enchant"] == ov["enchant"]:
+                return i
+        return cands[0] if cands else None
+    for ov in overview_items:
+        idx = pick(ov)
+        if idx is None:
+            continue
+        used.add(idx)
+        gc = gear_cards[idx]
+        ov["stats"], ov["passives"], ov["actives"] = gc["stats"], gc["passives"], gc["actives"]
+        if not ov["icon"] and gc["icon"]:
+            ov["icon"] = gc["icon"]
+        if ov["enchant"] is None:
+            ov["enchant"] = gc["enchant"]
+    for idx, gc in enumerate(gear_cards):
+        if idx not in used:
+            gc["id"] = str(100 + idx)
+            overview_items.append(gc)
+    return overview_items
+
+
+def _section(page_html, cls):
+    m = re.search(rf'<section[^>]+class="[^"]*\b{cls}\b[^"]*"[^>]*>(.*?)</section>', page_html, flags=re.I | re.S)
+    return m.group(1) if m else ""
+
+
+def parse_overview(page_html):
+    out = {"stats": {}, "divine": [], "cp": [], "profile": [], "boards": []}
+    sec = _section(page_html, "ov-stats")
+    if sec:
+        main, _, divine = sec.partition("win-sub")
+        for k, v in re.findall(r'<span class="k">([^<]+)</span>\s*<b[^>]*>([^<]+)</b>', main, flags=re.I):
+            v = clean_text(v)
+            out["stats"][clean_text(k)] = int(v) if v.isdigit() else v
+        for title, val in re.findall(r'<div class="r" title="([^"]+)">.*?<b>([^<]+)</b>\s*</div>', divine, flags=re.I | re.S):
+            title = html_lib.unescape(title)
+            mm = re.match(r"(.+?)\s*\[(.+?)\]", title)
+            out["divine"].append({
+                "name": mm.group(1) if mm else title,
+                "lord": mm.group(2) if mm else "",
+                "value": clean_text(val),
+            })
+    sec = _section(page_html, "ov-cp")
+    for k, v in re.findall(r'<span class="k">([^<]+)</span>\s*<b[^>]*>([^<]+)</b>', sec, flags=re.I):
+        out["cp"].append({"label": clean_text(k), "value": clean_text(v)})
+    sec = _section(page_html, "ov-profile")
+    for k, v in re.findall(r'<(?:div|a)\b[^>]*class="r"[^>]*>\s*<span>([^<]+)</span>\s*<b[^>]*>(.*?)</b>\s*</(?:div|a)>', sec, flags=re.I | re.S):
+        out["profile"].append({"label": clean_text(k), "value": clean_text(v)})
+    sec = _section(page_html, "ov-dae")
+    for bid, nm, c, t in re.findall(
+        r'<a\b[^>]*href="[^"]*board=(\d+)[^"]*"[^>]*>\s*<span class="n[^"]*">([^<]+)</span>\s*<span class="c[^"]*">(\d+)\s*<small>\s*/\s*(\d+)\s*</small>',
+        sec, flags=re.I,
+    ):
+        out["boards"].append({"id": bid, "name": clean_text(nm), "unlocked": int(c), "total": int(t)})
+    return out
+
+
+def _num_tail(text):
+    m = re.search(r"([+-]?\d+(?:\.\d+)?)\s*(%?)\s*$", text)
+    if not m:
+        return text.strip(), None, ""
+    return text[:m.start()].strip(), float(m.group(1)), m.group(2)
+
+
+def _fmt_num(v, pct):
+    s = f"{int(v)}" if float(v).is_integer() else f"{v:.1f}".rstrip("0").rstrip(".")
+    return f"+{s}{pct}" if v >= 0 else f"{s}{pct}"
+
+
+def parse_daevanion_boards(page_html):
+    boards = []
+    chunks = re.split(r'<div[^>]+class="[^"]*\bdae-grid\b[^"]*"[^>]*>', page_html, flags=re.I)
+    for idx, chunk in enumerate(chunks[1:], start=1):
+        total = unlocked = 0
+        name = ""
+        skills, stats = {}, {}
+        for attrs in re.findall(r'<button\b([^>]*)>', chunk, flags=re.I):
+            cls_m = re.search(r'class="([^"]*)"', attrs, flags=re.I)
+            tokens = cls_m.group(1).split() if cls_m else []
+            if "node" not in tokens:
+                continue
+            title_m = re.search(r'title="([^"]*)"', attrs, flags=re.I)
+            title = html_lib.unescape(title_m.group(1)) if title_m else ""
+            total += 1
+            is_open = "open" in tokens
+            if "start" in tokens:
+                name = re.sub(r"\s*-\s*Start\s*$", "", title, flags=re.I).strip() or name
+            if not is_open:
+                continue
+            unlocked += 1
+            if "start" in tokens:
+                continue
+            label, _, desc = title.partition(": ")
+            key, val, pct = _num_tail(desc or label)
+            if val is None:
+                continue
+            if label.lower().startswith("skill level up"):
+                sk_name = label.split(" - ", 1)[1].strip() if " - " in label else key
+                skills[sk_name] = skills.get(sk_name, 0) + val
+            else:
+                k = (key or label, pct)
+                stats[k] = stats.get(k, 0) + val
+        if total == 0:
+            continue
+        boards.append({
+            "id": str(idx),
+            "name": name or f"Board {idx}",
+            "unlocked": unlocked,
+            "total": total,
+            "skills": [{"name": n, "value": f"+{int(v)}"} for n, v in sorted(skills.items())],
+            "stats": [{"name": k[0], "value": _fmt_num(v, k[1])} for k, v in sorted(stats.items())],
+        })
+    return boards
+
+
+def scrape_siel_all(srv_clean, name_clean):
+    base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
+    result = {"equipment": [], "daevanion": [], "stats": {}, "divine": [], "cp": [], "profile": []}
+    ov_html = _get_text(base)
+    overview_items, boards_meta = [], []
+    if ov_html:
+        overview_items = parse_overview_slots(ov_html)
+        ov = parse_overview(ov_html)
+        for k in ("stats", "divine", "cp", "profile"):
+            result[k] = ov[k]
+        boards_meta = ov["boards"]
+    gear_html = _get_text(base + "/gear", timeout=16)
+    gear_cards = parse_it_cards(gear_html) if gear_html else []
+    result["equipment"] = merge_gear(overview_items, gear_cards)
+    if boards_meta:
+        def load(b):
+            page = _get_text(f"{base}/daevanion?board={b['id']}")
+            parsed = parse_daevanion_boards(page) if page else []
+            detail = next((x for x in parsed if x["name"].lower() == b["name"].lower()), parsed[0] if parsed else {})
+            return {
+                "id": b["id"],
+                "name": b["name"],
+                "unlocked": b["unlocked"],
+                "total": b["total"],
+                "skills": detail.get("skills", []),
+                "stats": detail.get("stats", []),
+            }
+        try:
+            with ThreadPoolExecutor(max_workers=6) as ex:
+                result["daevanion"] = list(ex.map(load, boards_meta))
+        except Exception:
+            result["daevanion"] = [{"id": b["id"], "name": b["name"], "unlocked": b["unlocked"], "total": b["total"], "skills": [], "stats": []} for b in boards_meta]
+    else:
+        page = _get_text(base + "/daevanion")
+        result["daevanion"] = parse_daevanion_boards(page) if page else []
+    return result
+
+
+SCRAPED_KEYS = ("equipment", "daevanion", "stats", "divine", "cpTrend", "profile")
+
+
+def apply_scraped(player, scraped):
+    if not isinstance(scraped, dict):
+        return
+    eq = scraped.get("equipment")
+    if isinstance(eq, list) and eq:
+        player["equipment"] = [x for x in eq if isinstance(x, dict)]
+    dv = scraped.get("daevanion")
+    if isinstance(dv, list) and dv:
+        player["daevanion"] = [x for x in dv if isinstance(x, dict)]
+    if isinstance(scraped.get("stats"), dict) and scraped["stats"] and not player.get("stats"):
+        player["stats"] = scraped["stats"]
+    for src, dst in (("divine", "divine"), ("cp", "cpTrend"), ("profile", "profile")):
+        if isinstance(scraped.get(src), list) and scraped[src]:
+            player[dst] = scraped[src]
+
+
+def normalize_player(raw_data, name, server):
+    if not isinstance(raw_data, dict):
+        return None
+    p = raw_data.get("player") if isinstance(raw_data.get("player"), dict) else raw_data
+    if not isinstance(p, dict):
+        return None
+    cp = p.get("combatPower") or p.get("combat_power") or p.get("cp") or 0
+    il = p.get("itemLevel") or p.get("item_level") or p.get("gearScore") or 0
+    lv = p.get("level") or p.get("lv") or 45
+    cls = p.get("className") or p.get("class") or p.get("job") or "Daeva"
+    real_name = p.get("name") or name
+    stats = p.get("stats") if isinstance(p.get("stats"), dict) else {}
+    raw_daev = p.get("daevanion") or p.get("daevanionBoards") or p.get("boards") or []
+    daev_list = []
+    if isinstance(raw_daev, list):
+        for item in raw_daev:
+            if isinstance(item, dict):
+                daev_list.append({
+                    "id": str(item.get("id") or item.get("boardId") or ""),
+                    "name": item.get("name") or item.get("boardName") or "Board",
+                    "unlocked": int(item.get("unlocked") or item.get("current") or 0),
+                    "total": int(item.get("total") or item.get("max") or 88),
+                    "skills": item.get("skills", []),
+                    "stats": item.get("stats", []),
+                })
+    elif isinstance(raw_daev, dict):
+        for k, v in raw_daev.items():
+            if isinstance(v, dict):
+                daev_list.append({
+                    "id": str(v.get("id") or ""),
+                    "name": str(k),
+                    "unlocked": int(v.get("unlocked") or v.get("current") or 0),
+                    "total": int(v.get("total") or v.get("max") or 88),
+                    "skills": v.get("skills", []),
+                    "stats": v.get("stats", []),
+                })
+    return {
+        "player": {
+            "name": str(real_name),
+            "server": server.capitalize(),
+            "level": int(lv),
+            "className": str(cls),
+            "combatPower": int(float(cp)),
+            "itemLevel": int(float(il)),
+            "stats": stats,
+            "daevanion": daev_list,
+            "equipment": [],
+            "raw": p,
+        }
+    }
+
+
+def store_push(payload):
+    if not isinstance(payload, dict):
+        return False, "Invalid payload"
+    name = re.sub(r"[^a-zA-Z0-9_-]", "", str(payload.get("name", ""))).strip()
+    srv = re.sub(r"[^a-zA-Z0-9]", "", str(payload.get("server", "nemon"))).lower() or "nemon"
+    if not name:
+        return False, "Missing name"
+    norm = normalize_player(payload.get("data"), name, srv)
+    if not norm:
+        return False, "Unrecognised player data"
+    key = f"{srv}:{name.lower()}"
+    prev_pl = (CHAR_STORE.get(key) or {}).get("player") or {}
+    scraped = payload.get("scraped")
+    if not isinstance(scraped, dict):
+        scraped = {"equipment": payload.get("equipment"), "daevanion": payload.get("daevanion")}
+    apply_scraped(norm["player"], scraped)
+    for k in SCRAPED_KEYS:
+        if not norm["player"].get(k) and prev_pl.get(k):
+            norm["player"][k] = prev_pl[k]
+    norm["pushed_at"] = time.time()
+    CHAR_STORE[key] = norm
+    p = norm["player"]
+    return True, f"stored {len(p.get('equipment') or [])} items, {len(p.get('daevanion') or [])} boards, {len(p.get('stats') or {})} stats"
+
+
+def fetch_player(name, server):
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
+    if not name_clean:
+        return None, "Invalid player name"
+    key = f"{srv_clean}:{name_clean.lower()}"
+    srv_id = SERVER_IDS.get(srv_clean, srv_clean if srv_clean.isdigit() else "2309")
+    urls_to_try = [
+        f"{SIEL_API_BASE}/{srv_id}/{name_clean}",
+        f"{SIEL_API_BASE}/{srv_clean}/{name_clean}",
+    ]
+    for url in urls_to_try:
+        try:
+            resp = cffi_requests.get(
+                url,
+                impersonate="chrome",
+                headers={
+                    "Accept": "application/json, text/plain, */*",
+                    "Referer": f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}",
+                },
+                timeout=12,
+            )
+            if resp.status_code == 200:
+                norm = normalize_player(resp.json(), name_clean, srv_clean)
+                if norm and (norm["player"]["combatPower"] > 0 or norm["player"]["itemLevel"] > 0):
+                    stored = CHAR_STORE.get(key) or {}
+                    stored_pl = stored.get("player") or {}
+                    fresh = (time.time() - stored.get("pushed_at", 0)) < PUSH_FRESH_SECS and bool(stored_pl.get("equipment"))
+                    if fresh:
+                        for k in SCRAPED_KEYS:
+                            if stored_pl.get(k) and (k in ("equipment", "daevanion") or not norm["player"].get(k)):
+                                norm["player"][k] = stored_pl[k]
+                    else:
+                        apply_scraped(norm["player"], scrape_siel_all(srv_clean, name_clean))
+                        for k in SCRAPED_KEYS:
+                            if not norm["player"].get(k) and stored_pl.get(k):
+                                norm["player"][k] = stored_pl[k]
+                    if stored.get("pushed_at"):
+                        norm["pushed_at"] = stored["pushed_at"]
+                    CHAR_STORE[key] = norm
+                    return norm, None
+            elif resp.status_code == 404:
+                return None, f"Player '{name_clean}' not found on {srv_clean.capitalize()}"
+        except Exception:
+            continue
+    if key in CHAR_STORE:
+        return CHAR_STORE[key], None
+    return None, f"Siel.tools rate-limited or '{name_clean}' unavailable on {srv_clean.capitalize()}"
+
+
+def debug_siel(name, server):
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
+    srv_id = SERVER_IDS.get(srv_clean, "2309")
+    report = {"server": srv_clean, "name": name_clean, "checks": []}
+    targets = [
+        ("overview_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"),
+        ("gear_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"),
+        ("daevanion_html", f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board=31"),
+        ("api_player", f"{SIEL_API_BASE}/{srv_id}/{name_clean}"),
+    ]
+    for label, url in targets:
+        entry = {"label": label, "url": url}
+        try:
+            r = cffi_requests.get(url, impersonate="chrome", timeout=15,
+                                  headers={"Referer": f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"})
+            body = r.text or ""
+            entry["status"] = r.status_code
+            entry["length"] = len(body)
+            entry["content_type"] = r.headers.get("content-type", "")
+            if label.endswith("_html"):
+                entry["slot_links"] = len(re.findall(r'class="slot\s', body, flags=re.I))
+                entry["it_cards"] = len(re.findall(r'class="it[\s"]', body, flags=re.I))
+                entry["dae_grids"] = len(re.findall(r'dae-grid', body))
+                entry["has_ov_stats"] = "ov-stats" in body
+                entry["it_sub_spans"] = len(re.findall(r'it-sub', body, flags=re.I))
+                entry["arc_sub_spans"] = len(re.findall(r'arc-sub', body, flags=re.I))
+                entry["snippet"] = body[:800]
+            else:
+                entry["snippet"] = body[:500]
+        except Exception as e:
+            entry["error"] = f"{type(e).__name__}: {e}"
+        report["checks"].append(entry)
+    return report
+
+
+def scrape_board(url, board_type):
+    found = []
+    try:
+        resp = cffi_requests.get(url, impersonate="chrome", headers={"Accept-Language": "en-US,en;q=0.9"}, timeout=15)
+        pattern = rf'<a[^>]+href="(/en-us/board/{board_type}/view\?articleId=[^"]+)"[^>]*>(.*?)</a>'
+        for href, raw_title in re.findall(pattern, resp.text, flags=re.I | re.S):
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", raw_title)).strip()
+            if len(title) > 4:
+                found.append({"title": title, "url": f"https://aion2.plaync.com{href}", "source": "NCSOFT Official"})
+            if len(found) >= 5:
+                break
+    except Exception:
+        pass
+    return found
+
+
+def fetch_official_news():
+    now = time.time()
+    if NEWS_CACHE["data"] and now - NEWS_CACHE["ts"] < 900:
+        return NEWS_CACHE["data"]
+    items = scrape_board(UPDATE_LIST_URL, "update") + scrape_board(NOTICE_LIST_URL, "notice")
+    if not items:
+        items = [{"title": "AION 2 Official Patch Notes & Updates", "url": UPDATE_LIST_URL, "source": "NCSOFT Official"}]
+    NEWS_CACHE["ts"] = now
+    NEWS_CACHE["data"] = items
+    return items
+
+
+class HubHandler(BaseHTTPRequestHandler):
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != "/push":
+            return self._send_json(404, {"error": "Not found"})
+        if PUSH_TOKEN and self.headers.get("X-Push-Token", "") != PUSH_TOKEN:
+            return self._send_json(403, {"error": "Forbidden"})
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 2_000_000:
+            return self._send_json(400, {"error": "Bad body size"})
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception:
+            return self._send_json(400, {"error": "Invalid JSON"})
+        ok, msg = store_push(payload)
+        return self._send_json(200 if ok else 400, {"ok": ok, "message": msg})
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+
+        if parsed.path in ("/", "/health"):
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.21", "cached": len(CHAR_STORE)})
+
+        if parsed.path == "/player":
+            name = (qs.get("name") or [""])[0]
+            server = (qs.get("server") or ["Nemon"])[0]
+            data, err = fetch_player(name, server)
+            if data:
+                return self._send_json(200, data)
+            return self._send_json(404, {"error": err or "Player not found"})
+
+        if parsed.path == "/debug":
+            name = (qs.get("name") or ["Teiza"])[0]
+            server = (qs.get("server") or ["Nemon"])[0]
+            return self._send_json(200, debug_siel(name, server))
+
+        if parsed.path == "/news":
+            return self._send_json(200, {"items": fetch_official_news()})
+
+        return self._send_json(404, {"error": "Not found"})
+
+    def log_message(self, format, *args):
+        return
+
+
+# ΔΙΟΡΘΩΣΗ: Προστέθηκαν τα __ (underscores)
+if __name__ == "__main__":
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
+    print(f"AION DAEVA HUB Backend v0.0.21 listening on port {PORT}")
+    server.serve_forever()
