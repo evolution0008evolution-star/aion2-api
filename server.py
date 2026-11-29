@@ -95,7 +95,7 @@ def parse_it_cards(gear_html):
             main_stats.insert(0, exceed)
         if meta:
             main_stats.insert(0, meta)
-        # Passives: it-sub + arc-sub + manastones
+        # ΔΙΟΡΘΩΣΗ: Προσθήκη arc-sub για Arcana items
         passives = extract_spans(card_html, "it-sub") + extract_spans(card_html, "arc-sub")
         stones_m = re.search(r'<div[^>]+class="[^"]*\bit-stones\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if stones_m:
@@ -105,7 +105,6 @@ def parse_it_cards(gear_html):
                 stone_val = clean_text(st_inner)
                 if stone_val:
                     passives.append(f"[{stone_type}] {stone_val}")
-        # Actives: it-skills + arc-skills
         actives = []
         skills_m = re.search(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
         if skills_m:
@@ -279,6 +278,7 @@ def parse_daevanion_boards(page_html):
         if total == 0:
             continue
         boards.append({
+            "id": str(idx),
             "name": name or f"Board {idx}",
             "unlocked": unlocked,
             "total": total,
@@ -289,7 +289,6 @@ def parse_daevanion_boards(page_html):
 
 
 def scrape_siel_all(srv_clean, name_clean):
-    """Scrapes EVERYTHING: equipment with passives/actives, all Daevanion boards with skills/stats."""
     base = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     result = {"equipment": [], "daevanion": [], "stats": {}, "divine": [], "cp": [], "profile": []}
     ov_html = _get_text(base)
@@ -304,7 +303,6 @@ def scrape_siel_all(srv_clean, name_clean):
     gear_cards = parse_it_cards(gear_html) if gear_html else []
     result["equipment"] = merge_gear(overview_items, gear_cards)
     
-    # ΦΟΡΤΩΝΟΥΜΕ ΟΛΑ ΤΑ DAEVANION DETAILS με parallel scraping
     if boards_meta:
         def load(b):
             page = _get_text(f"{base}/daevanion?board={b['id']}")
@@ -367,8 +365,8 @@ def normalize_player(raw_data, name, server):
         for item in raw_daev:
             if isinstance(item, dict):
                 daev_list.append({
-                    "name": item.get("name") or item.get("boardName") or "Board",
                     "id": str(item.get("id") or item.get("boardId") or ""),
+                    "name": item.get("name") or item.get("boardName") or "Board",
                     "unlocked": int(item.get("unlocked") or item.get("current") or 0),
                     "total": int(item.get("total") or item.get("max") or 88),
                     "skills": item.get("skills", []),
@@ -378,8 +376,8 @@ def normalize_player(raw_data, name, server):
         for k, v in raw_daev.items():
             if isinstance(v, dict):
                 daev_list.append({
-                    "name": str(k),
                     "id": str(v.get("id") or ""),
+                    "name": str(k),
                     "unlocked": int(v.get("unlocked") or v.get("current") or 0),
                     "total": int(v.get("total") or v.get("max") or 88),
                     "skills": v.get("skills", []),
@@ -503,8 +501,6 @@ def debug_siel(name, server):
                 entry["has_ov_stats"] = "ov-stats" in body
                 entry["it_sub_spans"] = len(re.findall(r'it-sub', body, flags=re.I))
                 entry["arc_sub_spans"] = len(re.findall(r'arc-sub', body, flags=re.I))
-                entry["it_skills"] = len(re.findall(r'it-skills', body, flags=re.I))
-                entry["arc_skills"] = len(re.findall(r'arc-skills', body, flags=re.I))
                 entry["snippet"] = body[:800]
             else:
                 entry["snippet"] = body[:500]
@@ -586,7 +582,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.20", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.21", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -612,5 +608,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.20 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.21 listening on port {PORT}")
     server.serve_forever()
