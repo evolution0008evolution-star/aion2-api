@@ -671,6 +671,15 @@ def fetch_player(name, server):
 
     stored = CHAR_STORE.get(key)
     if stored and (now - stored.get("pushed_at", 0) < PUSH_FRESH_SECS or now - stored.get("fetched_at", 0) < PLAYER_TTL):
+        spl = stored.get("player") or {}
+        if not spl.get("daevanion"):
+            # The Bridge push had no boards: discover them here so the tab is never empty.
+            full = fetch_boards_fallback(srv_clean, name_clean)
+            if full:
+                for b in full:
+                    BOARD_CACHE[(key, b["id"])] = (now, b)
+                _trim(BOARD_CACHE)
+                spl["daevanion"] = [{k: b[k] for k in ("id", "name", "unlocked", "total")} for b in full]
         return stored, None  # recently pushed by the Bridge, or just fetched for another viewer
 
     with ThreadPoolExecutor(max_workers=1) as ex:
