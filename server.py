@@ -143,14 +143,27 @@ def parse_it_cards(gear_html):
     return cards
 
 
+LAST_FETCH = {}  # url -> HTTP status / error name of the last request (shown in /player diagnostics)
+
+
 def _get_text(url, timeout=14):
-    try:
-        r = cffi_requests.get(url, impersonate="chrome", timeout=timeout,
-                              headers={"Accept-Language": "en-US,en;q=0.9"})
-        if r.status_code == 200:
-            return r.text
-    except Exception:
-        pass
+    status = "error"
+    for imp in ("chrome", "safari"):  # a second browser fingerprint is tried only when the first one is refused
+        try:
+            r = cffi_requests.get(url, impersonate=imp, timeout=timeout,
+                                  headers={"Accept-Language": "en-US,en;q=0.9"})
+            status = r.status_code
+            if r.status_code == 200:
+                LAST_FETCH[url] = 200
+                return r.text
+            if r.status_code not in (403, 429, 503):
+                break
+        except Exception as e:
+            status = type(e).__name__
+            break
+    if len(LAST_FETCH) > 600:
+        LAST_FETCH.clear()
+    LAST_FETCH[url] = status
     return None
 
 
@@ -295,15 +308,17 @@ def parse_daevanion_boards(page_html):
             if is_start:
                 name = re.sub(r"\s*-\s*Start\s*$", "", title, flags=re.I).strip() or name
             area_m = re.search(r"grid-area:\s*(\d+)\s*/\s*(\d+)", attrs, flags=re.I)
-            kind_m = re.search(r"board_icon_([a-z]+)", inner, flags=re.I)
-            kind = (kind_m.group(1).lower() if kind_m else "common")
+            icon_m = re.search(r"board_icon_([a-z0-9_]+)\.png", inner, flags=re.I)
+            icon = icon_m.group(1).lower() if icon_m else ""
+            kind_m = re.match(r"([a-z0-9]+)", icon)
+            kind = (kind_m.group(1) if kind_m else "common")
             if is_start:
                 kind = "start"
             if area_m:
                 nodes.append({
                     "r": int(area_m.group(1)), "c": int(area_m.group(2)),
                     "s": "start" if is_start else ("open" if is_open else "closed"),
-                    "k": kind, "t": title,
+                    "k": kind, "t": title, "i": icon,
                 })
             if not is_open:
                 continue
@@ -357,9 +372,9 @@ def fetch_equipment_details(srv_clean, name_clean, overview=None):
     return merge_gear(slots, cards)
 
 
-def fetch_board(srv_clean, name_clean, board_id, name_hint=""):
+def fetch_board(srv_clean, name_clean, board_id, name_hint="", timeout=14):
     """Slow part: one Daevanion board page with its full node layout."""
-    page = _get_text(f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board={board_id}")
+    page = _get_text(f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/daevanion?board={board_id}", timeout=timeout)
     parsed = parse_daevanion_boards(page) if page else []
     if not parsed:
         return None
@@ -586,6 +601,21 @@ def get_overview_cached(srv_clean, name_clean, max_age=OVERVIEW_TTL):
     return ov
 
 
+
+BOARD_IDS = ["31", "32", "33", "34", "35", "36"]
+
+
+def fetch_boards_fallback(srv_clean, name_clean):
+    """Used only when the overview page gave no board list: loads the six board pages directly."""
+    def load(bid):
+        try:
+            return fetch_board(srv_clean, name_clean, bid, timeout=8)
+        except Exception:
+            return None
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        return [b for b in ex.map(load, BOARD_IDS) if b]
+
+
 def fetch_player(name, server):
     """FAST path: the player API and the Siel.tools overview page are requested in parallel.
     Item details and Daevanion layouts are loaded later, only when the viewer asks for them."""
@@ -615,10 +645,20 @@ def fetch_player(name, server):
         return None, err or f"Siel.tools rate-limited or '{name_clean}' unavailable on {srv_clean.capitalize()}"
 
     pl = norm["player"]
+    ov_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
     if ov:
         OVERVIEW_CACHE[key] = (now, ov)
         _trim(OVERVIEW_CACHE)
         apply_overview(pl, ov)
+    if not pl.get("daevanion"):
+        # overview unreadable (or it had no board list): try the board pages directly
+        full = fetch_boards_fallback(srv_clean, name_clean)
+        if full:
+            for b in full:
+                BOARD_CACHE[(key, b["id"])] = (now, b)
+            _trim(BOARD_CACHE)
+            pl["daevanion"] = [{k: b[k] for k in ("id", "name", "unlocked", "total")} for b in full]
+    pl["scrape"] = {"overview": LAST_FETCH.get(ov_url, "unknown") if not ov else 200}
     if stored:
         old = stored.get("player") or {}
         for k in SCRAPED_KEYS:  # fall back to older data for anything still empty
@@ -626,7 +666,8 @@ def fetch_player(name, server):
                 pl[k] = old[k]
         if stored.get("pushed_at"):
             norm["pushed_at"] = stored["pushed_at"]
-    norm["fetched_at"] = now
+    # only a result that actually contains the Siel.tools data may be reused for other viewers
+    norm["fetched_at"] = now if (pl.get("daevanion") and pl.get("stats")) else 0
     CHAR_STORE[key] = norm
     _trim_store()
     return norm, None
@@ -813,7 +854,7 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.18", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.19", "cached": len(CHAR_STORE)})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -856,5 +897,5 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.18 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.19 listening on port {PORT}")
     server.serve_forever()
