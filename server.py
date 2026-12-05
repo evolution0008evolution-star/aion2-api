@@ -18,6 +18,15 @@ from bits_store import (
 )
 
 PORT = int(os.environ.get("PORT", 10000))
+
+def _env_enabled(name):
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
+
+# Staging-only safety gate. Both flags must be explicitly enabled.
+BITS_COMMERCE_STAGE_ENABLED = _env_enabled("BITS_COMMERCE_STAGE_ENABLED")
+TWITCH_ALLOW_SANDBOX = _env_enabled("TWITCH_ALLOW_SANDBOX")
+BITS_ROUTES_ENABLED = BITS_COMMERCE_STAGE_ENABLED and TWITCH_ALLOW_SANDBOX
+
 PUSH_TOKEN = os.environ.get("PUSH_TOKEN", "")  # optional shared secret for /push
 PUSH_FRESH_SECS = 600  # reuse pushed equipment for 10 minutes
 SIEL_ORIGIN = "https://siel.tools"
@@ -896,6 +905,8 @@ class HubHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path not in ("/push", "/verify-bits"):
             return self._send_json(404, {"error": "Not found"})
+        if parsed.path == "/verify-bits" and not BITS_ROUTES_ENABLED:
+            return self._send_json(503, {"ok": False, "error": "Bits staging routes are disabled"})
 
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -956,6 +967,8 @@ class HubHandler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
 
         if parsed.path == "/viewer/themes":
+            if not BITS_ROUTES_ENABLED:
+                return self._send_json(503, {"ok": False, "error": "Bits staging routes are disabled"})
             extension_jwt = self.headers.get("X-Extension-JWT", "").strip()
             if not extension_jwt:
                 return self._send_json(401, {"ok": False, "error": "Missing Twitch Extension authorization"})
@@ -973,7 +986,7 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True, "skins": skins})
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.20", "cached": len(CHAR_STORE)})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.21-staging", "cached": len(CHAR_STORE), "bits_staging_enabled": BITS_ROUTES_ENABLED})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -1016,5 +1029,6 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.20 listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.21-staging listening on port {PORT}")
+    print(f"Bits staging routes enabled: {BITS_ROUTES_ENABLED}")
     server.serve_forever()
