@@ -1061,7 +1061,11 @@ def get_equipment(name, server):
         previous_cache = EQUIP_CACHE.get(key)
 
         overview = get_overview_cached(srv_clean, name_clean)
-        equipment = fetch_equipment_details(srv_clean, name_clean, overview)
+        # The overview request has already been attempted. Pass an empty mapping
+        # on failure so fetch_equipment_details does not repeat the same request.
+        equipment = fetch_equipment_details(
+            srv_clean, name_clean, overview if overview is not None else {}
+        )
 
         if equipment and _has_details(equipment):
             fetched_at = time.time()
@@ -1084,7 +1088,16 @@ def get_equipment(name, server):
         fallback = cached_equipment(allow_stale=True)
         if fallback:
             return fallback, None
-        return None, "Equipment unavailable right now"
+        # Include safe upstream HTTP/status diagnostics in the response. This
+        # reads the statuses from the current request; it makes no extra calls.
+        overview_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
+        gear_url = f"{overview_url}/gear"
+        overview_status = LAST_FETCH.get(overview_url, "not-recorded")
+        gear_status = LAST_FETCH.get(gear_url, "not-recorded")
+        return None, (
+            "Equipment unavailable right now "
+            f"(overview={overview_status}; gear={gear_status})"
+        )
     finally:
         with EQUIP_INFLIGHT_LOCK:
             if EQUIP_INFLIGHT.get(key) is event:
