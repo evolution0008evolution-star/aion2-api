@@ -1,8 +1,8 @@
 """Staging-only Twitch Bits verification and viewer theme entitlements.
 
-This module is intentionally not imported by server.py yet. Do not enable real
-purchases until the route, frontend callback, PostgreSQL and Twitch sandbox
-flow have been tested end-to-end.
+The HTTP routes are present in server.py but are disabled unless both
+BITS_COMMERCE_STAGE_ENABLED and TWITCH_ALLOW_SANDBOX are explicitly enabled.
+Never use this staging configuration for production transactions.
 """
 from __future__ import annotations
 
@@ -25,12 +25,42 @@ except ImportError:  # pragma: no cover - deployment configuration error
     psycopg = None
 
 
+ALL_PREMIUM_SKINS: tuple[str, ...] = (
+    "divine",
+    "abyss",
+    "frost",
+    "dragon",
+    "amethyst",
+    "verdant",
+    "storm",
+    "astral",
+    "christmas",
+)
+
 SKU_TO_SKINS: dict[str, tuple[str, ...]] = {
     "skin_divine": ("divine",),
     "skin_abyss": ("abyss",),
     "skin_frost": ("frost",),
     "skin_dragon": ("dragon",),
-    "skin_bundle_all": ("divine", "abyss", "frost", "dragon"),
+    "skin_amethyst": ("amethyst",),
+    "skin_verdant": ("verdant",),
+    "skin_storm": ("storm",),
+    "skin_astral": ("astral",),
+    "skin_christmas": ("christmas",),
+    "skin_bundle_all": ALL_PREMIUM_SKINS,
+}
+
+SKU_TO_BITS: dict[str, int] = {
+    "skin_divine": 100,
+    "skin_abyss": 100,
+    "skin_frost": 100,
+    "skin_dragon": 100,
+    "skin_amethyst": 100,
+    "skin_verdant": 100,
+    "skin_storm": 100,
+    "skin_astral": 100,
+    "skin_christmas": 100,
+    "skin_bundle_all": 700,
 }
 
 
@@ -239,6 +269,9 @@ def verify_bits_receipt(
         bits_amount = 0
     if bits_amount <= 0:
         raise BitsVerificationError("Helix transaction has an invalid Bits amount")
+    expected_bits = SKU_TO_BITS.get(sku)
+    if expected_bits is None or bits_amount != expected_bits:
+        raise BitsVerificationError("Helix transaction Bits amount does not match the catalog price")
 
     if product.get("broadcast") is not False:
         raise BitsVerificationError("Personal theme products must not be broadcast")
@@ -327,6 +360,12 @@ def record_verified_purchase(verified: dict[str, Any]) -> dict[str, Any]:
         raise BitsVerificationError("Invalid verified transaction details")
     if supplied_skins != expected_skins:
         raise BitsVerificationError("Verified theme list does not match the product SKU")
+    try:
+        verified_bits_amount = int(verified.get("bits_amount"))
+    except (TypeError, ValueError):
+        verified_bits_amount = 0
+    if verified_bits_amount != SKU_TO_BITS.get(sku):
+        raise BitsVerificationError("Verified Bits amount does not match the product SKU")
 
     viewer_key = _viewer_storage_key(twitch_user_id)
     ensure_schema()
