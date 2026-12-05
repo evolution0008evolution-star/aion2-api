@@ -1,4 +1,3 @@
-import base64
 import html as html_lib
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -9,10 +8,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from curl_cffi import requests as cffi_requests
 
-try:
-    import jwt
-except ImportError:
-    jwt = None
+from bits_store import (
+    BitsConfigurationError,
+    BitsVerificationError,
+    list_viewer_skins,
+    record_verified_purchase,
+    verify_bits_receipt as verify_viewer_bits_receipt,
+    verify_extension_viewer_token,
+)
 
 PORT = int(os.environ.get("PORT", 10000))
 PUSH_TOKEN = os.environ.get("PUSH_TOKEN", "")  # optional shared secret for /push
@@ -21,16 +24,6 @@ SIEL_ORIGIN = "https://siel.tools"
 SIEL_API_BASE = "https://siel.tools/api/players/eu"
 NOTICE_LIST_URL = "https://aion2.plaync.com/en-us/board/notice/list"
 UPDATE_LIST_URL = "https://aion2.plaync.com/en-us/board/update/list"
-
-TWITCH_EXT_SECRET = os.environ.get("TWITCH_EXT_SECRET", "").strip()
-TWITCH_ALLOW_SANDBOX = os.environ.get("TWITCH_ALLOW_SANDBOX", "").strip().lower() in ("1", "true", "yes")
-
-SKU_TO_SKIN = {
-    "skin_divine": "divine",
-    "skin_abyss": "abyss",
-    "skin_frost": "frost",
-    "skin_dragon": "dragon",
-}
 
 SERVER_IDS = {
     "nemon": "2309", "hithanya": "2308", "siel": "2301", "israphel": "2302",
@@ -58,39 +51,6 @@ GRADE_MAP = {
 
 CHAR_STORE = {}
 NEWS_CACHE = {"ts": 0.0, "data": None}
-
-
-def verify_bits_receipt(receipt_token):
-    if not receipt_token or not isinstance(receipt_token, str):
-        return False, None, "Missing transactionReceipt"
-    if jwt is None:
-        return False, None, "PyJWT not installed on server"
-    if not TWITCH_EXT_SECRET:
-        return False, None, "TWITCH_EXT_SECRET not configured on server"
-    try:
-        secret_bytes = base64.b64decode(TWITCH_EXT_SECRET)
-        decoded = jwt.decode(
-            receipt_token,
-            secret_bytes,
-            algorithms=["HS256"],
-            options={"verify_aud": False},
-        )
-    except Exception as e:
-        return False, None, f"Invalid receipt JWT: {type(e).__name__}"
-
-    data = decoded.get("data") if isinstance(decoded.get("data"), dict) else decoded
-    product = data.get("product") if isinstance(data.get("product"), dict) else {}
-    sku = str(product.get("sku") or data.get("sku") or "").strip()
-    in_dev = bool(product.get("inDevelopment") or data.get("inDevelopment"))
-
-    if in_dev and not TWITCH_ALLOW_SANDBOX:
-        return False, None, "Sandbox transactions are disabled"
-
-    skin_id = SKU_TO_SKIN.get(sku)
-    if not skin_id:
-        return False, None, f"Unknown product SKU: {sku}"
-
-    return True, skin_id, "ok"
 
 
 def clean_text(raw_html):
@@ -919,7 +879,7 @@ class HubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token, X-Extension-JWT")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -928,7 +888,7 @@ class HubHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token, X-Extension-JWT")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -949,11 +909,42 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._send_json(400, {"error": "Invalid JSON"})
 
         if parsed.path == "/verify-bits":
-            receipt = payload.get("transactionReceipt") if isinstance(payload, dict) else None
-            ok, skin_id, msg = verify_bits_receipt(receipt)
-            if ok:
-                return self._send_json(200, {"ok": True, "skin": skin_id})
-            return self._send_json(400, {"ok": False, "error": msg})
+            if not isinstance(payload, dict):
+                return self._send_json(400, {"ok": False, "error": "Invalid request body"})
+
+            extension_jwt = self.headers.get("X-Extension-JWT", "").strip()
+            if not extension_jwt:
+                return self._send_json(401, {"ok": False, "error": "Missing Twitch Extension authorization"})
+
+            try:
+                viewer = verify_extension_viewer_token(extension_jwt)
+            except BitsVerificationError:
+                return self._send_json(401, {"ok": False, "error": "Invalid or expired Twitch Extension authorization"})
+            except BitsConfigurationError:
+                return self._send_json(503, {"ok": False, "error": "Bits verification is not configured"})
+
+            try:
+                verified = verify_viewer_bits_receipt(
+                    payload.get("transactionReceipt"),
+                    payload.get("transactionID"),
+                    viewer,
+                    payload.get("domainID"),
+                )
+            except BitsVerificationError as exc:
+                return self._send_json(400, {"ok": False, "error": str(exc)})
+            except BitsConfigurationError:
+                return self._send_json(503, {"ok": False, "error": "Bits verification is not configured"})
+            except Exception:
+                return self._send_json(502, {"ok": False, "error": "Twitch transaction verification is temporarily unavailable"})
+
+            try:
+                result = record_verified_purchase(verified)
+            except BitsVerificationError as exc:
+                return self._send_json(409, {"ok": False, "error": str(exc)})
+            except Exception:
+                return self._send_json(503, {"ok": False, "error": "Theme ownership storage is temporarily unavailable"})
+
+            return self._send_json(200, result)
 
         if PUSH_TOKEN and self.headers.get("X-Push-Token", "") != PUSH_TOKEN:
             return self._send_json(403, {"error": "Forbidden"})
@@ -963,6 +954,23 @@ class HubHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
+
+        if parsed.path == "/viewer/themes":
+            extension_jwt = self.headers.get("X-Extension-JWT", "").strip()
+            if not extension_jwt:
+                return self._send_json(401, {"ok": False, "error": "Missing Twitch Extension authorization"})
+            try:
+                viewer = verify_extension_viewer_token(extension_jwt)
+            except BitsVerificationError:
+                return self._send_json(401, {"ok": False, "error": "Invalid or expired Twitch Extension authorization"})
+            except BitsConfigurationError:
+                return self._send_json(503, {"ok": False, "error": "Theme ownership is not configured"})
+
+            try:
+                skins = list_viewer_skins(viewer["twitch_user_id"])
+            except Exception:
+                return self._send_json(503, {"ok": False, "error": "Theme ownership storage is temporarily unavailable"})
+            return self._send_json(200, {"ok": True, "skins": skins})
 
         if parsed.path in ("/", "/health"):
             return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.20", "cached": len(CHAR_STORE)})

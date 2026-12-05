@@ -1,2 +1,3 @@
 curl_cffi
 PyJWT
+psycopg[binary]
