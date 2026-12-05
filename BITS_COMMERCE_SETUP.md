@@ -1,93 +1,71 @@
-# Viewer Bits Themes — staged backend work
+# AION DAEVA HUB — Bits Commerce Staging
 
-This folder contains a staging-only implementation. It is not deployed and does not change the running AION DAEVA HUB service. `bits_store.py` must remain disconnected from `server.py` until the end-to-end testing gates below pass.
+This branch is for staging only. It must not be used to process public production purchases.
 
-## Goal
+## Products
 
-Persist personal theme ownership against the Twitch account that completed the Bits transaction. Classic remains free. Individual products use these SKUs:
+Classic is free. The nine premium skins and their exact Bits prices are:
 
-- `skin_divine` → `divine`
-- `skin_abyss` → `abyss`
-- `skin_frost` → `frost`
-- `skin_dragon` → `dragon`
-- Optional `skin_bundle_all` → all four premium themes
+| Product | SKU | Bits | Granted skin |
+|---|---|---:|---|
+| Divine Wings | `skin_divine` | 100 | `divine` |
+| Abyssal Legion | `skin_abyss` | 100 | `abyss` |
+| Aether Frost | `skin_frost` | 100 | `frost` |
+| Balaur Dragonic | `skin_dragon` | 100 | `dragon` |
+| Mystic Amethyst | `skin_amethyst` | 100 | `amethyst` |
+| Verdant Sovereign | `skin_verdant` | 100 | `verdant` |
+| Storm Azure | `skin_storm` | 100 | `storm` |
+| Astral Void | `skin_astral` | 100 | `astral` |
+| Christmas Edition | `skin_christmas` | 100 | `christmas` |
+| All Skins Bundle | `skin_bundle_all` | 700 | all nine premium skins |
 
-## Safety gates before wiring routes
+The backend checks the SKU and the exact Bits amount against this catalog. It never trusts a price or SKU supplied by the browser.
 
-1. A parent/legal guardian must handle Twitch developer monetization onboarding, tax, payout, and financial details whenever required for an under-18 developer. Do not put credentials, payment information, tax information, or secrets in source control or chat.
-2. Use a persistent PostgreSQL database for entitlements. Do not store purchase ownership in the Render Web Service filesystem or process memory.
-3. Keep all of these values server-side in the hosting provider's environment settings. Never put them in browser JavaScript or Git:
-   - `DATABASE_URL`
-   - `TWITCH_EXT_SECRET`
-   - `TWITCH_EXTENSION_ID`
-   - `TWITCH_CLIENT_ID` (must match the Extension ID)
-   - `TWITCH_CLIENT_SECRET` (server-side only; used to request an app access token for Helix transaction verification)
-   - `ENTITLEMENT_HMAC_SECRET` (a long random secret; the code requires at least 32 bytes)
-   - `TWITCH_ALLOW_SANDBOX=true` only during an approved sandbox test; remove/disable it for production.
-4. Install the packages in `requirements.txt`: `curl_cffi`, `PyJWT`, and `psycopg[binary]`.
-5. The frontend must send the current Twitch Extension JWT in the `X-Extension-JWT` header. The backend must derive the account ID from the verified JWT, never from a JSON body field.
-6. The frontend transaction handler must process only callbacks where `initiator === "current_user"`. The Bits products for personal cosmetics must have Broadcast disabled (`is_broadcast=false` in the product catalog / `broadcast=false` in the Helix transaction record).
-7. Test only with Bits products marked **In Development** and an Extension version in testing/hosted-testing. Twitch's documentation says development products do not deduct Bits during testing when the Extension version is not Released. Do not use a production Bits product for tests.
+## Staging gate
 
-## Twitch receipt and Helix field formats
+The `/viewer/themes` and `/verify-bits` routes return HTTP 503 unless both server-side variables are explicitly enabled:
 
-The signed Bits receipt JWT has `topic="bits_transaction_receipt"`. Its `data` object contains `domainID`, `transactionId`, and `userId`; it does not provide the SKU used for the entitlement grant. The code checks those signed fields and obtains the SKU, buyer, currency, amount, product domain, broadcaster, and `broadcast` setting from the authoritative Helix transaction response.
+- `BITS_COMMERCE_STAGE_ENABLED=true`
+- `TWITCH_ALLOW_SANDBOX=true`
 
-Twitch documents two different domain strings, and the code intentionally checks them separately:
+Keep both disabled until the staging environment variables and tests are reviewed. The sandbox flag is only for products marked **In Development** and a non-Released Extension test version. Twitch documents that these test product exchanges do not deduct Bits from the developer's or test viewer's Bits balance. Released versions do not receive In Development products from `getProducts`.
 
-- Extension callback / receipt `domainID`: `twitch.ext` + Extension ID (no extra dot after `ext`).
-- Helix `product_data.domain`: `twitch.ext.` + Extension ID (with a dot after `ext`).
+Do not set `TWITCH_ALLOW_SANDBOX=true` on a production service. This staging code is not a production payment configuration.
 
-The Helix request must include both `extension_id` and the transaction `id`. The app access token's Client ID must match the Extension ID.
+## Required server-side environment variables
 
-## Data handling
+Set these only in the Render Environment settings of the dedicated staging service. Never commit or paste their values into source control or chat.
 
-The database stores a keyed HMAC of the Twitch numeric user ID rather than the raw ID, plus the transaction ID, SKU, and purchased skin IDs. No Twitch password, access token, Extension secret, or payment details are stored. A transaction ID is unique, so replays cannot grant the same purchase again. The verified transaction buyer and broadcaster must match the signed Extension JWT context.
+- `DATABASE_URL` — the Internal Database URL for the dedicated staging PostgreSQL database.
+- `TWITCH_EXT_SECRET` — the Base64-encoded Extension shared secret.
+- `TWITCH_EXTENSION_ID` — the Extension ID.
+- `TWITCH_CLIENT_ID` — must match `TWITCH_EXTENSION_ID`.
+- `TWITCH_CLIENT_SECRET` — server-side OAuth client secret used to request the app access token for Helix.
+- `ENTITLEMENT_HMAC_SECRET` — a random secret of at least 32 bytes used to derive pseudonymous viewer keys.
+- `BITS_COMMERCE_STAGE_ENABLED` — leave false/unset until ready for staging route tests.
+- `TWITCH_ALLOW_SANDBOX` — leave false/unset until ready for development-product sandbox tests.
 
-## Staged backend route contract
+## Verification and storage
 
-The staging branch now contains these routes in `server.py`. They are not deployed while the branch remains separate from `main`.
+1. The browser sends the current Twitch Extension JWT in `X-Extension-JWT`.
+2. The backend verifies the JWT signature and derives the linked Twitch user ID from the signed claims. It never accepts a viewer ID from request JSON.
+3. The backend verifies the signed Bits receipt (`topic=bits_transaction_receipt`) and matches its transaction ID, user ID, and callback domain.
+4. The backend queries Twitch Helix for the authoritative transaction. It checks the buyer, broadcaster, Extension domain, SKU, Bits currency, exact catalog amount, and Broadcast=false.
+5. The backend records the transaction and grants the matched skins in PostgreSQL in an idempotent operation. Duplicate transaction IDs cannot grant another purchase.
+6. `GET /viewer/themes` returns only the authenticated viewer's purchased skins.
 
-### `POST /verify-bits`
+The database stores an HMAC of the numeric Twitch user ID, not the raw ID. It stores transaction IDs, SKUs, and granted skin IDs. Do not put Extension secrets, OAuth client secrets, database URLs, or payment/tax information in Git or frontend code.
 
-Required header:
+## Twitch product configuration
 
-- `X-Extension-JWT: <latest auth.token from Twitch.ext.onAuthorized>`
+For personal cosmetic items, set **Broadcast = No**. Keep the nine individual products at 100 Bits and the All Skins Bundle at 700 Bits. In Development = Yes is appropriate for the non-Released testing phase; it is not a public-release setting.
 
-Expected JSON body from the Twitch `onTransactionComplete` callback:
+## Validation checklist before any release
 
-- `transactionReceipt`
-- `transactionID`
-- `domainID`
-
-The frontend must call this route only when `transaction.initiator === "current_user"`. The backend independently verifies the signed JWT, receipt, transaction ID, domain, buyer, broadcaster/channel, SKU, Bits cost, and `broadcast=false`; it never accepts a viewer ID or SKU from the request body.
-
-A successful response contains `ok`, `already_processed`, and the unlocked `skins`. Repeated delivery of the same transaction for the same buyer is idempotent.
-
-### `GET /viewer/themes`
-
-Required header:
-
-- `X-Extension-JWT: <latest auth.token from Twitch.ext.onAuthorized>`
-
-Returns `{ "ok": true, "skins": [...] }` for the identity-linked Twitch account in the verified JWT. It does not accept a user ID in the query string or request body.
-
-Both routes require the persistent database and the server-side secrets listed above. Until those are configured in a dedicated staging environment, a 503 response is expected. The old unauthenticated receipt-only behavior has been removed from the staging branch.
-
-## Current limitations
-
-- `bits_store.py` contains isolated verification/storage functions only.
-- It is deliberately not imported by `server.py`; the live API remains unchanged.
-- No backend routes, frontend purchase UI, or Bits product catalog entries are included in these files.
-- The receipt/Helix flow still needs a real Twitch development transaction test before routes can be connected.
-- The PostgreSQL schema has not been created or tested against a staging database.
-- Do not set `SKIN_COMMERCE=true` or unlock themes based on localStorage. Entitlement state must come from the verified backend response.
-
-## Safe implementation order
-
-1. Validate the receipt parser and Helix field checks using a Twitch development transaction.
-2. Create and test persistent PostgreSQL storage in staging.
-3. Add authenticated backend routes that read `X-Extension-JWT`, verify the receipt, record the transaction atomically, and return the authenticated viewer's own themes.
-4. Add frontend handling for `onAuthorized` and `onTransactionComplete`; process only `current_user` callbacks and refresh entitlements from the backend.
-5. Test duplicate callbacks, invalid receipts, a different buyer, a different channel, wrong Extension domain, broadcast-enabled products, unknown SKUs, and a bundle purchase.
-6. Only after all tests pass, review the draft PR. Do not merge or deploy this staging module before the gates pass.
+- Verify catalog mapping and price checks with unit tests.
+- Confirm PostgreSQL is the dedicated staging database.
+- Confirm the stage routes return 503 with either safety flag absent.
+- Validate a legitimate Twitch development transaction end-to-end before any entitlement is granted.
+- Test duplicate transaction IDs, invalid/expired JWTs, missing identity link, mismatched viewer, mismatched broadcaster, wrong Extension domain, unknown SKU, wrong price, Broadcast=true, and a bundle transaction.
+- Test the frontend only processes `initiator === "current_user"`.
+- Keep production deployment, public Bits products, payouts, and monetization onboarding separate from this staging work.
