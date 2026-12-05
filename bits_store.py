@@ -1,7 +1,8 @@
 """Staging-only Twitch Bits verification and viewer theme entitlements.
 
-Not imported by server.py yet. Real purchases stay disabled until a responsible
-adult completes the required Twitch monetization setup and persistent DB checks.
+This module is intentionally not imported by server.py yet. Do not enable real
+purchases until the route, frontend callback, PostgreSQL and Twitch sandbox
+flow have been tested end-to-end.
 """
 from __future__ import annotations
 
@@ -15,16 +16,16 @@ from curl_cffi import requests as http
 
 try:
     import jwt
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - deployment configuration error
     jwt = None
 
 try:
     import psycopg
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - deployment configuration error
     psycopg = None
 
 
-SKU_TO_SKINS = {
+SKU_TO_SKINS: dict[str, tuple[str, ...]] = {
     "skin_divine": ("divine",),
     "skin_abyss": ("abyss",),
     "skin_frost": ("frost",),
@@ -34,11 +35,11 @@ SKU_TO_SKINS = {
 
 
 class BitsConfigurationError(RuntimeError):
-    pass
+    """Raised when a required server-side setting or dependency is missing."""
 
 
 class BitsVerificationError(ValueError):
-    pass
+    """Raised when Twitch cannot authoritatively verify a Bits transaction."""
 
 
 def _required_env(name: str) -> str:
@@ -49,10 +50,14 @@ def _required_env(name: str) -> str:
 
 
 def _secret_bytes() -> bytes:
+    """Decode the base64-encoded Twitch Extension shared secret."""
     try:
-        return base64.b64decode(_required_env("TWITCH_EXT_SECRET"), validate=True)
+        secret = base64.b64decode(_required_env("TWITCH_EXT_SECRET"), validate=True)
     except Exception as exc:
         raise BitsConfigurationError("TWITCH_EXT_SECRET is invalid") from exc
+    if not secret:
+        raise BitsConfigurationError("TWITCH_EXT_SECRET is empty")
+    return secret
 
 
 def _decode_twitch_jwt(token: str) -> dict[str, Any]:
@@ -60,6 +65,7 @@ def _decode_twitch_jwt(token: str) -> dict[str, Any]:
         raise BitsVerificationError("Missing Twitch JWT")
     if jwt is None:
         raise BitsConfigurationError("PyJWT is not installed")
+
     try:
         claims = jwt.decode(
             token,
@@ -69,13 +75,14 @@ def _decode_twitch_jwt(token: str) -> dict[str, Any]:
         )
     except Exception as exc:
         raise BitsVerificationError("Invalid or expired Twitch JWT") from exc
+
     if not isinstance(claims, dict):
         raise BitsVerificationError("Invalid Twitch JWT payload")
     return claims
 
 
 def verify_extension_viewer_token(token: str) -> dict[str, str]:
-    """Derive the buyer from Twitch's signed JWT; never trust a body-supplied ID."""
+    """Verify the Extension JWT and derive identity only from signed claims."""
     claims = _decode_twitch_jwt(token)
     role = str(claims.get("role") or "")
     channel_id = str(claims.get("channel_id") or "")
@@ -83,8 +90,10 @@ def verify_extension_viewer_token(token: str) -> dict[str, str]:
     opaque_user_id = str(claims.get("opaque_user_id") or "")
     is_unlinked = str(claims.get("is_unlinked", "false")).lower() == "true"
 
-    if role not in {"viewer", "moderator"} or not channel_id:
+    if role not in {"viewer", "moderator", "broadcaster"}:
         raise BitsVerificationError("This Twitch session cannot access viewer entitlements")
+    if not channel_id.isdigit():
+        raise BitsVerificationError("Twitch channel identity is missing or invalid")
     if not twitch_user_id.isdigit() or not opaque_user_id.startswith("U") or is_unlinked:
         raise BitsVerificationError(
             "Share your Twitch identity with this Extension to use personal themes"
@@ -98,6 +107,7 @@ def verify_extension_viewer_token(token: str) -> dict[str, str]:
 
 
 def _get_app_access_token() -> str:
+    """Request a server-side app access token for the Extension's Helix calls."""
     client_id = _required_env("TWITCH_CLIENT_ID")
     client_secret = _required_env("TWITCH_CLIENT_SECRET")
     extension_id = _required_env("TWITCH_EXTENSION_ID")
@@ -115,16 +125,19 @@ def _get_app_access_token() -> str:
     )
     response.raise_for_status()
     payload = response.json()
-    token = payload.get("access_token")
+    token = payload.get("access_token") if isinstance(payload, dict) else None
     if not isinstance(token, str) or not token:
         raise BitsConfigurationError("Twitch did not return an app access token")
     return token
 
 
 def _get_authoritative_transaction(transaction_id: str) -> dict[str, Any]:
-    """Ask Helix for the transaction; client-provided SKU/cost is never trusted."""
+    """Fetch one transaction from Helix; do not trust SKU/cost from the browser."""
     extension_id = _required_env("TWITCH_EXTENSION_ID")
     client_id = _required_env("TWITCH_CLIENT_ID")
+    if client_id != extension_id:
+        raise BitsConfigurationError("TWITCH_CLIENT_ID must match TWITCH_EXTENSION_ID")
+
     app_token = _get_app_access_token()
     response = http.get(
         "https://api.twitch.tv/helix/extensions/transactions",
@@ -136,8 +149,9 @@ def _get_authoritative_transaction(transaction_id: str) -> dict[str, Any]:
         timeout=15,
     )
     response.raise_for_status()
-    rows = response.json().get("data") or []
-    if len(rows) != 1:
+    payload = response.json()
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
         raise BitsVerificationError("Twitch could not confirm this transaction")
     return rows[0]
 
@@ -148,75 +162,113 @@ def verify_bits_receipt(
     viewer_claims: dict[str, str],
     callback_domain_id: str,
 ) -> dict[str, Any]:
-    """Verify receipt signature and cross-check every grant against Helix."""
+    """Verify the signed receipt and cross-check the transaction against Helix.
+
+    Twitch's Extension callback/receipt domain is ``twitch.ext`` + extension ID.
+    Helix product_data.domain is ``twitch.ext.`` + extension ID. These formats
+    are intentionally checked separately.
+    """
     if not isinstance(expected_transaction_id, str) or not expected_transaction_id:
         raise BitsVerificationError("Missing transaction ID")
+    if not isinstance(viewer_claims, dict):
+        raise BitsVerificationError("Missing authenticated viewer identity")
+
+    twitch_user_id = str(viewer_claims.get("twitch_user_id") or "")
+    if not twitch_user_id.isdigit():
+        raise BitsVerificationError("Missing authenticated viewer identity")
+
     extension_id = _required_env("TWITCH_EXTENSION_ID")
-    expected_domain = f"twitch.ext{extension_id}"
-    if callback_domain_id != expected_domain:
-        raise BitsVerificationError("Transaction belongs to a different Extension")
+    expected_callback_domain = f"twitch.ext{extension_id}"
+    expected_helix_domain = f"twitch.ext.{extension_id}"
+
+    if callback_domain_id != expected_callback_domain:
+        raise BitsVerificationError("Transaction callback belongs to a different Extension")
 
     receipt = _decode_twitch_jwt(receipt_token)
     if receipt.get("topic") != "bits_transaction_receipt":
         raise BitsVerificationError("Receipt is not a Twitch Bits transaction")
 
-    data = receipt.get("data") if isinstance(receipt.get("data"), dict) else {}
-    receipt_product = data.get("product") if isinstance(data.get("product"), dict) else {}
+    # The signed receipt data contains domainID, transactionId and userId.
+    # It does NOT contain the product SKU; SKU is read from the Helix record.
+    data = receipt.get("data")
+    if not isinstance(data, dict):
+        raise BitsVerificationError("Receipt payload is missing transaction data")
+
     receipt_transaction_id = str(data.get("transactionId") or "")
     receipt_user_id = str(data.get("userId") or "")
-    receipt_domain = str(receipt_product.get("domainId") or "")
-    receipt_sku = str(receipt_product.get("sku") or "")
+    receipt_domain_id = str(data.get("domainID") or "")
 
     if receipt_transaction_id != expected_transaction_id:
         raise BitsVerificationError("Transaction ID does not match the signed receipt")
-    if receipt_user_id != viewer_claims["twitch_user_id"]:
+    if receipt_user_id != twitch_user_id:
         raise BitsVerificationError("Receipt buyer does not match the authorized viewer")
-    if receipt_domain and receipt_domain != expected_domain:
-        raise BitsVerificationError("Receipt belongs to a different Extension")
+    if receipt_domain_id != expected_callback_domain:
+        raise BitsVerificationError("Signed receipt belongs to a different Extension")
 
-    # Helix is authoritative for SKU, buyer, extension domain, cost and development mode.
     tx = _get_authoritative_transaction(expected_transaction_id)
-    product = tx.get("product_data") if isinstance(tx.get("product_data"), dict) else {}
+    product = tx.get("product_data")
+    if not isinstance(product, dict):
+        raise BitsVerificationError("Helix transaction is missing product details")
+
     sku = str(product.get("sku") or "")
-    user_id = str(tx.get("user_id") or "")
+    helix_user_id = str(tx.get("user_id") or "")
     product_domain = str(product.get("domain") or "")
-    cost = product.get("cost") if isinstance(product.get("cost"), dict) else {}
+    cost = product.get("cost")
+    if not isinstance(cost, dict):
+        raise BitsVerificationError("Helix transaction is missing cost details")
 
     if str(tx.get("id") or "") != expected_transaction_id:
         raise BitsVerificationError("Helix transaction ID mismatch")
     if tx.get("product_type") != "BITS_IN_EXTENSION":
         raise BitsVerificationError("Helix record is not a Bits Extension transaction")
-    if user_id != viewer_claims["twitch_user_id"]:
+    if helix_user_id != twitch_user_id:
         raise BitsVerificationError("Helix buyer does not match the authorized viewer")
-    if product_domain != expected_domain:
+    helix_broadcaster_id = str(tx.get("broadcaster_id") or "")
+    if helix_broadcaster_id != str(viewer_claims.get("channel_id") or ""):
+        raise BitsVerificationError("Transaction belongs to a different Twitch channel")
+    if product_domain != expected_helix_domain:
         raise BitsVerificationError("Helix transaction belongs to a different Extension")
-    if sku != receipt_sku or sku not in SKU_TO_SKINS:
-        raise BitsVerificationError("Receipt SKU does not match an allowed product")
-    if str(cost.get("type") or "").lower() != "bits" or int(cost.get("amount") or 0) <= 0:
-        raise BitsVerificationError("Helix transaction has an invalid Bits cost")
+    if sku not in SKU_TO_SKINS:
+        raise BitsVerificationError("Helix transaction contains an unknown theme SKU")
+    if str(cost.get("type") or "").lower() != "bits":
+        raise BitsVerificationError("Helix transaction has an invalid currency type")
+
+    try:
+        bits_amount = int(cost.get("amount"))
+    except (TypeError, ValueError):
+        bits_amount = 0
+    if bits_amount <= 0:
+        raise BitsVerificationError("Helix transaction has an invalid Bits amount")
+
     if product.get("broadcast") is not False:
         raise BitsVerificationError("Personal theme products must not be broadcast")
-    in_development = bool(product.get("inDevelopment"))
-    sandbox_enabled = os.environ.get("TWITCH_ALLOW_SANDBOX", "").lower() in {
+
+    in_development = product.get("inDevelopment")
+    sandbox_enabled = os.environ.get("TWITCH_ALLOW_SANDBOX", "").strip().lower() in {
         "1", "true", "yes"
     }
-    if in_development and not sandbox_enabled:
+    if sandbox_enabled and in_development is not True:
+        raise BitsVerificationError("Sandbox mode accepts only In Development products")
+    if not sandbox_enabled and in_development is True:
         raise BitsVerificationError("In-development products are accepted only in sandbox mode")
-    if sandbox_enabled and not in_development:
-        raise BitsVerificationError("Sandbox mode accepts only in-development products")
 
     return {
         "transaction_id": expected_transaction_id,
-        "twitch_user_id": user_id,
+        "twitch_user_id": helix_user_id,
         "sku": sku,
         "skins": SKU_TO_SKINS[sku],
-        "in_development": in_development,
-        "broadcaster_id": str(tx.get("broadcaster_id") or ""),
+        "in_development": in_development is True,
+        "broadcaster_id": helix_broadcaster_id,
+        "bits_amount": bits_amount,
     }
 
 
 def _viewer_storage_key(twitch_user_id: str) -> str:
+    if not twitch_user_id.isdigit():
+        raise BitsVerificationError("Invalid Twitch user ID")
     key = _required_env("ENTITLEMENT_HMAC_SECRET").encode("utf-8")
+    if len(key) < 32:
+        raise BitsConfigurationError("ENTITLEMENT_HMAC_SECRET must be at least 32 bytes")
     return hmac.new(key, twitch_user_id.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
@@ -227,7 +279,7 @@ def _connect():
 
 
 def ensure_schema() -> None:
-    """Create commerce tables without touching existing application data."""
+    """Create commerce tables without touching existing application tables."""
     with _connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -262,11 +314,22 @@ def ensure_schema() -> None:
 
 def record_verified_purchase(verified: dict[str, Any]) -> dict[str, Any]:
     """Atomically record a verified transaction and grant its skins exactly once."""
+    if not isinstance(verified, dict):
+        raise BitsVerificationError("Invalid verified transaction")
+
+    transaction_id = str(verified.get("transaction_id") or "")
+    twitch_user_id = str(verified.get("twitch_user_id") or "")
+    sku = str(verified.get("sku") or "")
+    expected_skins = SKU_TO_SKINS.get(sku)
+    supplied_skins = tuple(verified.get("skins") or ())
+
+    if not transaction_id or not twitch_user_id.isdigit() or expected_skins is None:
+        raise BitsVerificationError("Invalid verified transaction details")
+    if supplied_skins != expected_skins:
+        raise BitsVerificationError("Verified theme list does not match the product SKU")
+
+    viewer_key = _viewer_storage_key(twitch_user_id)
     ensure_schema()
-    viewer_key = _viewer_storage_key(str(verified["twitch_user_id"]))
-    transaction_id = str(verified["transaction_id"])
-    sku = str(verified["sku"])
-    skins = tuple(verified["skins"])
 
     with _connect() as conn:
         with conn.cursor() as cur:
@@ -288,9 +351,9 @@ def record_verified_purchase(verified: dict[str, Any]) -> dict[str, Any]:
                 existing = cur.fetchone()
                 if not existing or existing[0] != viewer_key or existing[1] != sku:
                     raise BitsVerificationError("This transaction was already used")
-                return {"ok": True, "already_processed": True, "skins": list(skins)}
+                return {"ok": True, "already_processed": True, "skins": list(expected_skins)}
 
-            for skin_id in skins:
+            for skin_id in expected_skins:
                 cur.execute(
                     """
                     INSERT INTO viewer_theme_entitlements
@@ -301,13 +364,13 @@ def record_verified_purchase(verified: dict[str, Any]) -> dict[str, Any]:
                     (viewer_key, skin_id, transaction_id),
                 )
 
-    return {"ok": True, "already_processed": False, "skins": list(skins)}
+    return {"ok": True, "already_processed": False, "skins": list(expected_skins)}
 
 
 def list_viewer_skins(twitch_user_id: str) -> list[str]:
     """Return only the authenticated viewer's purchased themes."""
-    ensure_schema()
     viewer_key = _viewer_storage_key(twitch_user_id)
+    ensure_schema()
     with _connect() as conn:
         with conn.cursor() as cur:
             cur.execute(
