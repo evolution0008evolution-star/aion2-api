@@ -1,9 +1,11 @@
 import html as html_lib
+from html.parser import HTMLParser
 import json
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
 import time
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from curl_cffi import requests as cffi_requests
@@ -85,105 +87,340 @@ def extract_spans(block_html, cls_name):
     return out
 
 
-def parse_it_cards(gear_html):
-    """Parses all <div class="it">...</div> blocks from Siel.tools /gear page."""
-    cards = []
-    # Split cleanly at each <div class="it"> card boundary
-    chunks = re.split(r'<div\s+class="it(?:\s+[^"]*)?">', gear_html, flags=re.I)
-    for chunk in chunks[1:]:
-        # Bound chunk before next major section
-        card_html = re.split(r'</section>|</article>|<div\s+class="(?:doll|win|gear-sec)', chunk, maxsplit=1)[0]
+class _SielNode:
+    """Small HTML tree node used to parse Siel.tools' nested equipment markup."""
+    def __init__(self, tag="document", attrs=None, parent=None):
+        self.tag = tag
+        self.attrs = dict(attrs or [])
+        self.parent = parent
+        self.children = []
 
-        name_m = re.search(r'<(span|div)\b[^>]*class="[^"]*\bit-name\b([^"]*)"[^>]*>(.*?)</\1>', card_html, flags=re.I | re.S)
-        if not name_m:
+    def walk(self):
+        yield self
+        for child in self.children:
+            if isinstance(child, _SielNode):
+                yield from child.walk()
+
+    def text_content(self):
+        parts = []
+        for child in self.children:
+            parts.append(child.text_content() if isinstance(child, _SielNode) else child)
+        return " ".join(parts)
+
+
+def _siel_classes(node):
+    return set((node.attrs.get("class") or "").lower().split())
+
+
+def _siel_has_class(node, class_name):
+    return class_name.lower() in _siel_classes(node)
+
+
+def _siel_text(node):
+    return re.sub(r"\s+", " ", html_lib.unescape(node.text_content())).strip()
+
+
+def _siel_find(node, class_name):
+    return next((x for x in node.walk() if x is not node and _siel_has_class(x, class_name)), None)
+
+
+def _siel_find_all(node, class_name):
+    return [x for x in node.walk() if x is not node and _siel_has_class(x, class_name)]
+
+
+def _siel_lines(node, class_name):
+    block = _siel_find(node, class_name)
+    if not block:
+        return []
+    direct_spans = [x for x in block.children if isinstance(x, _SielNode) and x.tag == "span"]
+    values = [_siel_text(x) for x in direct_spans] if direct_spans else [_siel_text(block)]
+    return [x for x in values if x]
+
+
+def _siel_slot_id(node):
+    cur = node
+    while cur is not None:
+        raw_id = cur.attrs.get("id", "")
+        match = re.search(r"(?:^|-)slot-(\d+|wings|pet)$", raw_id, re.I)
+        if match:
+            return match.group(1).lower()
+        match = re.fullmatch(r"slot-(\d+|wings|pet)", raw_id, re.I)
+        if match:
+            return match.group(1).lower()
+        cur = cur.parent
+    return ""
+
+
+def _siel_item_icon(node):
+    for candidate in node.walk():
+        if candidate.tag != "img":
             continue
-        cls_attr = name_m.group(2).lower()
-        name = clean_text(name_m.group(3))
+        src = candidate.attrs.get("src", "")
+        cur = candidate.parent
+        in_skills = False
+        while cur is not None and cur is not node:
+            if _siel_has_class(cur, "it-skills") or _siel_has_class(cur, "arc-skills"):
+                in_skills = True
+                break
+            cur = cur.parent
+        if not in_skills and src and "_SKILL_" not in src.upper():
+            return html_lib.unescape(src)
+    return ""
 
-        rarity = "Unique"
-        for k, v in GRADE_MAP.items():
-            if k in cls_attr:
-                rarity = v
+
+def _siel_skill_lines(node):
+    passives, actives = [], []
+    for skill_block in node.walk():
+        if not (_siel_has_class(skill_block, "it-skills") or _siel_has_class(skill_block, "arc-skills")):
+            continue
+        skills = _siel_find_all(skill_block, "sk")
+        for skill in skills:
+            name_node = _siel_find(skill, "sk-n")
+            name = _siel_text(name_node) if name_node else ""
+            ranks = [x for x in skill.walk() if x.tag == "b"]
+            rank = _siel_text(ranks[-1]) if ranks else ""
+            line = name or _siel_text(skill)
+            if name and rank and rank not in line:
+                line = f"{name} {rank}"
+            if not line:
+                continue
+            passive = any(
+                x.tag == "img" and "_SKILL_PASSIVE_" in (x.attrs.get("src", "").upper())
+                for x in skill.walk()
+            )
+            target = passives if passive else actives
+            if line not in target:
+                target.append(line)
+    return passives, actives
+
+
+class _SielHTMLParser(HTMLParser):
+    VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.root = _SielNode()
+        self.stack = [self.root]
+
+    def handle_starttag(self, tag, attrs):
+        node = _SielNode(tag.lower(), attrs, self.stack[-1])
+        self.stack[-1].children.append(node)
+        if tag.lower() not in self.VOID_TAGS:
+            self.stack.append(node)
+
+    def handle_startendtag(self, tag, attrs):
+        self.stack[-1].children.append(_SielNode(tag.lower(), attrs, self.stack[-1]))
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        for i in range(len(self.stack) - 1, 0, -1):
+            if self.stack[i].tag == tag:
+                del self.stack[i:]
                 break
 
-        ench_m = re.search(r'<span[^>]+class="[^"]*\bench\b[^"]*"[^>]*>\s*\+?(\d+)', card_html, flags=re.I | re.S)
-        enchant = int(ench_m.group(1)) if ench_m else None
+    def handle_data(self, data):
+        if data:
+            self.stack[-1].children.append(data)
 
-        exceed_m = re.search(r'<span[^>]+class="[^"]*\bexceed\b[^"]*"[^>]*>(.*?)</span>', card_html, flags=re.I | re.S)
-        exceed = clean_text(exceed_m.group(1)) if exceed_m else ""
 
-        meta_m = re.search(r'<div[^>]+class="[^"]*\bit-meta\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
-        meta = clean_text(meta_m.group(1)) if meta_m else ""
+def _parse_siel_item(node):
+    classes = _siel_classes(node)
+    if "it" in classes:
+        item_type = "equipment"
+        name_classes = ("it-name",)
+        fallback_slot = "Equipment"
+    elif "arc" in classes:
+        item_type = "arcana"
+        name_classes = ("it-name", "arc-name")
+        fallback_slot = "Arcana"
+    elif "wing" in classes:
+        item_type = "wing"
+        name_classes = ("wing-name", "it-name", "name")
+        fallback_slot = "Wings"
+    elif "pet" in classes:
+        item_type = "pet"
+        name_classes = ("pet-name", "it-name", "name")
+        fallback_slot = "Pet"
+    else:
+        return None
 
-        icon_scope = re.sub(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>.*?</div>', '', card_html, flags=re.I | re.S)
-        icon_m = re.search(r'<img[^>]+src="(https://assets\.playnccdn\.com/static-aion2-gamedata/resources/(?:Icon_|UT_)[^"]+)"', icon_scope, flags=re.I)
-        icon = icon_m.group(1) if icon_m else ""
+    name_node = None
+    for cls in name_classes:
+        name_node = _siel_find(node, cls)
+        if name_node:
+            break
+    name = _siel_text(name_node) if name_node else ""
+    if not name:
+        title = node.attrs.get("title", "")
+        name = html_lib.unescape(title).strip()
+    if not name:
+        return None
 
-        # Main stats (it-main)
-        main_stats = extract_spans(card_html, "it-main") + extract_spans(card_html, "arc-main")
+    slot_id = _siel_slot_id(node)
+    if not slot_id:
+        # Some Siel page variants put the slot id on a child rather than the card root.
+        for child in node.walk():
+            raw_id = child.attrs.get("id", "")
+            match = re.fullmatch(r"slot-(\d+|wings|pet)", raw_id, re.I)
+            if match:
+                slot_id = match.group(1).lower()
+                break
+
+    rarity_classes = _siel_classes(name_node) if name_node else set()
+    rarity_classes |= classes
+    rarity = _grade_of(" ".join(rarity_classes)) if rarity_classes else "Unique"
+
+    enchant = None
+    for candidate in node.walk():
+        if _siel_has_class(candidate, "ench"):
+            match = re.search(r"\+?\s*(\d+)", _siel_text(candidate))
+            if match:
+                enchant = int(match.group(1))
+                break
+
+    meta_node = _siel_find(node, "it-meta")
+    meta = _siel_text(meta_node) if meta_node else ""
+    item_level = None
+    level_match = re.search(r"(?:item\s*)?lv\.?\s*(\d+)", meta, re.I)
+    if level_match:
+        item_level = int(level_match.group(1))
+
+    stats = _siel_lines(node, "it-main") + _siel_lines(node, "arc-main")
+    exceed_node = _siel_find(node, "exceed")
+    if exceed_node:
+        exceed = _siel_text(exceed_node)
         if exceed:
-            main_stats.insert(0, exceed)
-        if meta:
-            main_stats.insert(0, meta)
+            stats.insert(0, exceed)
 
-        # Sub stats + Magic Stones (it-sub + it-stones -> Passives)
-        passives = extract_spans(card_html, "it-sub")
-        stones_m = re.search(r'<div[^>]+class="[^"]*\bit-stones\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
-        if stones_m:
-            for st_tag, st_inner in re.findall(r'<span([^>]*)>(.*?)</span>', stones_m.group(1), flags=re.I | re.S):
-                title_m = re.search(r'title="([^"]+)"', st_tag, flags=re.I)
-                stone_type = html_lib.unescape(title_m.group(1)) if title_m else "Manastone"
-                stone_val = clean_text(st_inner)
-                if stone_val:
-                    passives.append(f"[{stone_type}] {stone_val}")
+    additional_stats = _siel_lines(node, "it-sub")
+    magic_stones = []
+    stones_block = _siel_find(node, "it-stones")
+    if stones_block:
+        stone_nodes = _siel_find_all(stones_block, "st")
+        for stone in stone_nodes:
+            stone_text = _siel_text(stone)
+            if not stone_text:
+                continue
+            stone_type = html_lib.unescape(stone.attrs.get("title", "")).strip()
+            magic_stones.append(f"[{stone_type}] {stone_text}" if stone_type else stone_text)
+        if not stone_nodes:
+            magic_stones = _siel_lines(node, "it-stones")
 
-        # Skills (it-skills -> Actives)
-        actives = []
-        skills_m = re.search(r'<div[^>]+class="[^"]*\b(?:it-skills|arc-skills)\b[^"]*"[^>]*>(.*?)</div>', card_html, flags=re.I | re.S)
-        if skills_m:
-            # each skill is <span class="sk">...<span class="sk-n">Name</span><b>+2</b></span> (nested spans)
-            sk_parts = re.split(r'<span(?=[^>]*\sclass="(?:[^"]*\s)?sk(?:\s[^"]*)?")', skills_m.group(1), flags=re.I)
-            for part in sk_parts[1:]:
-                sk_txt = clean_text("<span" + part)
-                if sk_txt:
-                    actives.append(sk_txt)
+    passives, actives = _siel_skill_lines(node)
+    appearance = "Skin" if item_type == "wing" and "skin" in classes else None
+    pet_level_node = _siel_find(node, "pet-lv") if item_type == "pet" else None
+    pet_level = _siel_text(pet_level_node) if pet_level_node else None
 
-        cards.append({
-            "name": name,
-            "slot": meta.split("·")[0].strip() if "·" in meta else (meta or "Equipment"),
-            "icon": icon,
-            "rarity": rarity,
-            "enchant": enchant,
-            "stats": main_stats,
-            "passives": passives,
-            "actives": actives,
-        })
+    slot = SLOT_NAMES.get(slot_id, fallback_slot)
+    if meta and "·" in meta:
+        slot = meta.split("·", 1)[0].strip() or slot
+
+    item = {
+        "name": name,
+        "id": slot_id or None,
+        "slot": slot,
+        "itemType": item_type,
+        "icon": _siel_item_icon(node),
+        "rarity": rarity,
+        "enchant": enchant,
+        "meta": meta,
+        "itemLevel": item_level,
+        "stats": stats,
+        "additionalStats": additional_stats,
+        "magicStones": magic_stones,
+        "passives": passives,
+        "actives": actives,
+    }
+    if appearance:
+        item["appearance"] = appearance
+    if pet_level:
+        item["level"] = pet_level
+    return item
+
+
+def parse_it_cards(gear_html):
+    """Parse equipment, Arcana, Wings/skins and Pets from Siel.tools /gear HTML."""
+    if not gear_html:
+        return []
+    parser = _SielHTMLParser()
+    try:
+        parser.feed(gear_html)
+        parser.close()
+    except Exception:
+        return []
+
+    cards = []
+    target_classes = {"it", "arc", "wing", "pet"}
+    for node in parser.root.walk():
+        classes = _siel_classes(node)
+        if not (classes & target_classes):
+            continue
+        card = _parse_siel_item(node)
+        if card:
+            cards.append(card)
+
+    # Prefer the equipped wing item over a separate cosmetic skin when both are present.
+    cards.sort(key=lambda x: 1 if x.get("appearance") else 0)
     return cards
-
 
 LAST_FETCH = {}  # url -> HTTP status / error name of the last request (shown in /player diagnostics)
 
 
 def _get_text(url, timeout=14):
+    """Fetch Siel HTML while respecting a shared 429 cooldown.
+
+    A 429 applies to the Siel host, so do not immediately retry with another
+    browser fingerprint or let concurrent requests keep hammering it.
+    TLS certificate verification remains enabled by curl_cffi.
+    """
+    global _SIEL_RATE_LIMIT_UNTIL
+    now = time.time()
+    with _SIEL_RATE_LIMIT_LOCK:
+        remaining = _SIEL_RATE_LIMIT_UNTIL - now
+    if remaining > 0:
+        LAST_FETCH[url] = f"429 cooldown ({int(remaining) + 1}s remaining)"
+        return None
+
     status = "error"
-    for imp in ("chrome", "safari"):  # a second browser fingerprint is tried only when the first one is refused
+    for impersonation in ("chrome", "safari"):
         try:
-            r = cffi_requests.get(url, impersonate=imp, timeout=timeout,
-                                  headers={"Accept-Language": "en-US,en;q=0.9"})
-            status = r.status_code
-            if r.status_code == 200:
+            response = cffi_requests.get(
+                url,
+                impersonate=impersonation,
+                timeout=timeout,
+                headers={"Accept-Language": "en-US,en;q=0.9"},
+            )
+            status = response.status_code
+            if response.status_code == 200:
                 LAST_FETCH[url] = 200
-                return r.text
-            if r.status_code not in (403, 429, 503):
+                return response.text
+
+            if response.status_code == 429:
+                retry_header = response.headers.get("Retry-After", "")
+                try:
+                    cooldown = max(1, int(float(retry_header))) if retry_header else 90
+                except (TypeError, ValueError):
+                    cooldown = 90
+                # Never shorten a cooldown already set by another request.
+                with _SIEL_RATE_LIMIT_LOCK:
+                    _SIEL_RATE_LIMIT_UNTIL = max(
+                        _SIEL_RATE_LIMIT_UNTIL, time.time() + cooldown
+                    )
+                status = f"429 cooldown ({cooldown}s)"
                 break
-        except Exception as e:
-            status = type(e).__name__
+
+            # A second fingerprint may be tried for access-denied/service
+            # responses, but never for 429 rate limiting.
+            if response.status_code not in (403, 503):
+                break
+        except Exception as exc:
+            status = type(exc).__name__
             break
+
     if len(LAST_FETCH) > 600:
         LAST_FETCH.clear()
     LAST_FETCH[url] = status
     return None
-
 
 def _grade_of(cls_str):
     low = (cls_str or "").lower()
@@ -208,43 +445,60 @@ def parse_overview_slots(page_html):
             "icon": img_m.group(1) if img_m else "",
             "rarity": _grade_of(cls_str),
             "enchant": int(enc_m.group(1)) if enc_m else None,
-            "stats": [], "passives": [], "actives": [],
+            "itemType": ("arcana" if slot_id in ("41", "42", "43", "44", "45") else ("wing" if slot_id == "wings" else ("pet" if slot_id == "pet" else "equipment"))),
+            "stats": [], "additionalStats": [], "magicStones": [], "passives": [], "actives": [],
+            "level": None, "appearance": None, "itemLevel": None, "meta": "",
         })
     return items
 
-
 def merge_gear(overview_items, gear_cards):
-    """Adds the detailed /gear cards (stats, stones, skills) to the overview slots."""
+    """Merge detailed item data onto overview slots without mixing item categories."""
+    detail_keys = (
+        "stats", "additionalStats", "magicStones", "passives", "actives",
+        "meta", "itemLevel", "level", "appearance", "itemType",
+    )
     if not overview_items:
-        for idx, c in enumerate(gear_cards, start=1):
-            c["id"] = str(idx)
+        for idx, card in enumerate(gear_cards, start=1):
+            if not card.get("id"):
+                card["id"] = str(idx)
         return gear_cards
+
     used = set()
 
-    def pick(ov):
-        cands = [i for i, gc in enumerate(gear_cards) if i not in used and gc["name"].lower() == ov["name"].lower()]
-        for i in cands:
-            if gear_cards[i]["enchant"] == ov["enchant"]:
+    def pick(overview_item):
+        candidates = [
+            i for i, card in enumerate(gear_cards)
+            if i not in used
+            and card.get("name", "").strip().casefold() == overview_item.get("name", "").strip().casefold()
+            and (not overview_item.get("itemType") or not card.get("itemType")
+                 or overview_item.get("itemType") == card.get("itemType"))
+        ]
+        for i in candidates:
+            if gear_cards[i].get("enchant") == overview_item.get("enchant"):
                 return i
-        return cands[0] if cands else None
+        return candidates[0] if candidates else None
 
-    for ov in overview_items:
-        idx = pick(ov)
+    for overview_item in overview_items:
+        idx = pick(overview_item)
         if idx is None:
             continue
         used.add(idx)
-        gc = gear_cards[idx]
-        ov["stats"], ov["passives"], ov["actives"] = gc["stats"], gc["passives"], gc["actives"]
-        if not ov["icon"] and gc["icon"]:
-            ov["icon"] = gc["icon"]
-        if ov["enchant"] is None:
-            ov["enchant"] = gc["enchant"]
-    for idx, gc in enumerate(gear_cards):
-        if idx not in used:
-            gc["id"] = str(100 + idx)
-            overview_items.append(gc)
-    return overview_items
+        card = gear_cards[idx]
+        for key in detail_keys:
+            value = card.get(key)
+            if value not in (None, "", []):
+                overview_item[key] = value
+        if not overview_item.get("icon") and card.get("icon"):
+            overview_item["icon"] = card["icon"]
+        if overview_item.get("enchant") is None and card.get("enchant") is not None:
+            overview_item["enchant"] = card["enchant"]
 
+    for idx, card in enumerate(gear_cards):
+        if idx not in used:
+            if not card.get("id"):
+                card["id"] = str(100 + idx)
+            overview_items.append(card)
+    return overview_items
 
 def _section(page_html, cls):
     m = re.search(rf'<section[^>]+class="[^"]*\b{cls}\b[^"]*"[^>]*>(.*?)</section>', page_html, flags=re.I | re.S)
@@ -550,6 +804,12 @@ BOARD_TTL = 600
 OVERVIEW_CACHE = {}
 EQUIP_CACHE = {}
 BOARD_CACHE = {}
+# DAEVA SINGLE-FLIGHT + SIEL 429 GUARD
+_SIEL_RATE_LIMIT_UNTIL = 0.0
+_SIEL_RATE_LIMIT_LOCK = threading.Lock()
+EQUIP_INFLIGHT = {}  # character/server key -> shared in-flight Event
+EQUIP_INFLIGHT_LOCK = threading.Lock()
+
 
 
 def _trim(cache, limit=300):
@@ -566,8 +826,9 @@ def _trim_store(limit=400):
 
 
 def _has_details(equipment):
-    return any((it.get("stats") or it.get("passives") or it.get("actives")) for it in (equipment or []) if isinstance(it, dict))
-
+    detail_fields = ("stats", "additionalStats", "magicStones", "passives", "actives", "level", "appearance", "itemLevel")
+    return any(any(it.get(key) not in (None, "", []) for key in detail_fields)
+               for it in (equipment or []) if isinstance(it, dict))
 
 def apply_overview(player, ov):
     """Fast-path data from the single overview request."""
@@ -745,33 +1006,90 @@ def fetch_player(name, server):
 
 
 def get_equipment(name, server):
-    """SLOW path (only when the viewer opens the equipment panel)."""
-    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
-    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
+    """Load equipment once per character/server for concurrent viewers."""
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", str(server or "")).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip()
     if not name_clean:
         return None, "Invalid player name"
-    key = f"{srv_clean}:{name_clean.lower()}"
-    now = time.time()
-    stored = CHAR_STORE.get(key) or {}
-    spl = stored.get("player") or {}
-    if spl.get("equipmentDetailed") and spl.get("equipment") and now - stored.get("pushed_at", 0) < PUSH_FRESH_SECS:
-        return spl["equipment"], None
-    hit = EQUIP_CACHE.get(key)
-    if hit and now - hit[0] < EQUIP_TTL:
-        return hit[1], None
-    eq = fetch_equipment_details(srv_clean, name_clean, get_overview_cached(srv_clean, name_clean))
-    if eq:
-        if _has_details(eq):
-            EQUIP_CACHE[key] = (now, eq)
-            _trim(EQUIP_CACHE)
-            if stored:
-                spl["equipment"] = eq
-                spl["equipmentDetailed"] = True
-        return eq, None
-    if spl.get("equipment"):
-        return spl["equipment"], None
-    return None, "Equipment unavailable right now"
 
+    key = f"{srv_clean}:{name_clean.lower()}"
+
+    def cached_equipment(allow_stale=False):
+        current = time.time()
+        stored_entry = CHAR_STORE.get(key) or {}
+        stored_player = stored_entry.get("player") or {}
+        pushed_equipment = stored_player.get("equipment")
+        pushed_at = stored_entry.get("pushed_at", 0)
+        if (pushed_equipment and stored_player.get("equipmentDetailed")
+                and current - pushed_at < PUSH_FRESH_SECS):
+            return pushed_equipment
+
+        cached = EQUIP_CACHE.get(key)
+        if cached and (allow_stale or current - cached[0] < EQUIP_TTL):
+            return cached[1]
+
+        # Overview-only slots are a fallback, not a successful detail cache:
+        # the initial /equipment request must still try to load the /gear page.
+        if allow_stale and pushed_equipment:
+            return pushed_equipment
+        return None
+
+    # Fast paths are checked before registering an in-flight request.
+    ready = cached_equipment(allow_stale=False)
+    if ready:
+        return ready, None
+
+    with EQUIP_INFLIGHT_LOCK:
+        event = EQUIP_INFLIGHT.get(key)
+        is_owner = event is None
+        if is_owner:
+            event = threading.Event()
+            EQUIP_INFLIGHT[key] = event
+
+    if not is_owner:
+        # Other viewers share the same upstream request instead of issuing
+        # duplicate Siel requests for the same character.
+        event.wait(timeout=45)
+        ready = cached_equipment(allow_stale=True)
+        if ready:
+            return ready, None
+        return None, "Equipment refresh is already in progress; try again shortly"
+
+    try:
+        stored_entry = CHAR_STORE.get(key) or {}
+        stored_player = stored_entry.get("player") or {}
+        previous_cache = EQUIP_CACHE.get(key)
+
+        overview = get_overview_cached(srv_clean, name_clean)
+        equipment = fetch_equipment_details(srv_clean, name_clean, overview)
+
+        if equipment and _has_details(equipment):
+            fetched_at = time.time()
+            EQUIP_CACHE[key] = (fetched_at, equipment)
+            _trim(EQUIP_CACHE)
+            if stored_entry and stored_player:
+                stored_player["equipment"] = equipment
+                stored_player["equipmentDetailed"] = True
+            return equipment, None
+
+        # Keep valid overview icons even when /gear was rate-limited or returned
+        # markup without detail fields. Do not mark overview-only data detailed.
+        if equipment:
+            if stored_player and not stored_player.get("equipment"):
+                stored_player["equipment"] = equipment
+            if previous_cache and previous_cache[1]:
+                return previous_cache[1], None
+            return equipment, None
+
+        fallback = cached_equipment(allow_stale=True)
+        if fallback:
+            return fallback, None
+        return None, "Equipment unavailable right now"
+    finally:
+        with EQUIP_INFLIGHT_LOCK:
+            if EQUIP_INFLIGHT.get(key) is event:
+                EQUIP_INFLIGHT.pop(key, None)
+            event.set()
 
 def get_board(name, server, board_id):
     """SLOW path (only when the viewer opens a Daevanion board)."""
