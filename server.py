@@ -169,6 +169,14 @@ def _siel_item_icon(node):
 
 
 def _siel_skill_lines(node):
+    """PASSIVE/ACTIVE CLASSIFIER V2 — classify skill icons using flexible metadata.
+
+    Siel has used more than one passive-icon filename convention. Do not rely
+    only on the exact substring ``_SKILL_PASSIVE_``: also inspect image alt/title,
+    CSS classes, and common data attributes. Everything not positively marked
+    passive retains the previous active fallback, preserving the existing API
+    response shape and the current UI.
+    """
     passives, actives = [], []
     for skill_block in node.walk():
         if not (_siel_has_class(skill_block, "it-skills") or _siel_has_class(skill_block, "arc-skills")):
@@ -184,16 +192,26 @@ def _siel_skill_lines(node):
                 line = f"{name} {rank}"
             if not line:
                 continue
-            passive = any(
-                x.tag == "img" and "_SKILL_PASSIVE_" in (x.attrs.get("src", "").upper())
-                for x in skill.walk()
-            )
+
+            # Siel may identify passive skills in the image filename, its
+            # alt/title, or a class/data attribute on the image or .sk wrapper.
+            hints = []
+            for element in skill.walk():
+                attrs = element.attrs or {}
+                for attr_name in (
+                    "src", "alt", "title", "class", "aria-label",
+                    "data-type", "data-kind", "data-skill-type", "data-skill",
+                    "data-icon",
+                ):
+                    value = attrs.get(attr_name, "")
+                    if value:
+                        hints.append(str(value))
+            passive = any("passive" in value.casefold() for value in hints)
+
             target = passives if passive else actives
             if line not in target:
                 target.append(line)
     return passives, actives
-
-
 class _SielHTMLParser(HTMLParser):
     VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
