@@ -1060,12 +1060,15 @@ def get_equipment(name, server):
         stored_player = stored_entry.get("player") or {}
         previous_cache = EQUIP_CACHE.get(key)
 
-        overview = get_overview_cached(srv_clean, name_clean)
-        # The overview request has already been attempted. Pass an empty mapping
-        # on failure so fetch_equipment_details does not repeat the same request.
-        equipment = fetch_equipment_details(
-            srv_clean, name_clean, overview if overview is not None else {}
+        # Reuse an overview already loaded by /player, but do not make a second
+        # Siel HTML request just to build equipment. The /gear page carries its
+        # own slot IDs, so the parser can build the equipment list by itself.
+        overview_entry = OVERVIEW_CACHE.get(key)
+        overview_cached = bool(
+            overview_entry and time.time() - overview_entry[0] < OVERVIEW_TTL
         )
+        overview = overview_entry[1] if overview_cached else {}
+        equipment = fetch_equipment_details(srv_clean, name_clean, overview)
 
         if equipment and _has_details(equipment):
             fetched_at = time.time()
@@ -1090,9 +1093,8 @@ def get_equipment(name, server):
             return fallback, None
         # Include safe upstream HTTP/status diagnostics in the response. This
         # reads the statuses from the current request; it makes no extra calls.
-        overview_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}"
-        gear_url = f"{overview_url}/gear"
-        overview_status = LAST_FETCH.get(overview_url, "not-recorded")
+        gear_url = f"{SIEL_ORIGIN}/eu/{srv_clean}/{name_clean}/gear"
+        overview_status = "cache-hit" if overview_cached else "skipped (gear-only fetch)"
         gear_status = LAST_FETCH.get(gear_url, "not-recorded")
         return None, (
             "Equipment unavailable right now "
@@ -1213,13 +1215,16 @@ def fetch_official_news():
 
 
 class HubHandler(BaseHTTPRequestHandler):
-    def _send_json(self, code, payload):
+    def _send_json(self, code, payload, extra_headers=None):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Push-Token, X-Extension-JWT")
+        self.send_header("Access-Control-Expose-Headers", "Retry-After")
+        for header_name, header_value in (extra_headers or {}).items():
+            self.send_header(str(header_name), str(header_value))
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -1333,7 +1338,15 @@ class HubHandler(BaseHTTPRequestHandler):
             eq, err = get_equipment(name, server)
             if eq is not None:
                 return self._send_json(200, {"equipment": eq, "detailed": _has_details(eq)})
-            return self._send_json(404, {"error": err or "Equipment unavailable"})
+            error_message = err or "Equipment unavailable"
+            if "429 cooldown" in error_message.lower():
+                retry_after = max(1, int(_SIEL_RATE_LIMIT_UNTIL - time.time() + 0.999))
+                return self._send_json(
+                    429,
+                    {"error": error_message, "retryAfter": retry_after},
+                    {"Retry-After": retry_after},
+                )
+            return self._send_json(404, {"error": error_message})
 
         if parsed.path == "/daevanion":
             name = (qs.get("name") or [""])[0]
