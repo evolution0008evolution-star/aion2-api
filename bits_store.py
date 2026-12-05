@@ -196,17 +196,13 @@ def verify_bits_receipt(
         raise BitsVerificationError("Helix transaction has an invalid Bits cost")
     if product.get("broadcast") is not False:
         raise BitsVerificationError("Personal theme products must not be broadcast")
-    if bool(product.get("inDevelopment")) is False and os.environ.get(
-        "TWITCH_ALLOW_SANDBOX", ""
-    ).lower() in {"1", "true", "yes"}:
-        # A development server may accept released transactions only when explicitly
-        # switched out of sandbox mode; this prevents accidental real-purchase testing.
-        raise BitsVerificationError("Non-development product rejected in sandbox mode")
-
     in_development = bool(product.get("inDevelopment"))
-    if not in_development and os.environ.get("TWITCH_ALLOW_SANDBOX", "").lower() in {
+    sandbox_enabled = os.environ.get("TWITCH_ALLOW_SANDBOX", "").lower() in {
         "1", "true", "yes"
-    }:
+    }
+    if in_development and not sandbox_enabled:
+        raise BitsVerificationError("In-development products are accepted only in sandbox mode")
+    if sandbox_enabled and not in_development:
         raise BitsVerificationError("Sandbox mode accepts only in-development products")
 
     return {
