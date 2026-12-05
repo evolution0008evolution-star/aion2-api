@@ -44,6 +44,36 @@ The Helix request must include both `extension_id` and the transaction `id`. The
 
 The database stores a keyed HMAC of the Twitch numeric user ID rather than the raw ID, plus the transaction ID, SKU, and purchased skin IDs. No Twitch password, access token, Extension secret, or payment details are stored. A transaction ID is unique, so replays cannot grant the same purchase again. The verified transaction buyer and broadcaster must match the signed Extension JWT context.
 
+## Staged backend route contract
+
+The staging branch now contains these routes in `server.py`. They are not deployed while the branch remains separate from `main`.
+
+### `POST /verify-bits`
+
+Required header:
+
+- `X-Extension-JWT: <latest auth.token from Twitch.ext.onAuthorized>`
+
+Expected JSON body from the Twitch `onTransactionComplete` callback:
+
+- `transactionReceipt`
+- `transactionID`
+- `domainID`
+
+The frontend must call this route only when `transaction.initiator === "current_user"`. The backend independently verifies the signed JWT, receipt, transaction ID, domain, buyer, broadcaster/channel, SKU, Bits cost, and `broadcast=false`; it never accepts a viewer ID or SKU from the request body.
+
+A successful response contains `ok`, `already_processed`, and the unlocked `skins`. Repeated delivery of the same transaction for the same buyer is idempotent.
+
+### `GET /viewer/themes`
+
+Required header:
+
+- `X-Extension-JWT: <latest auth.token from Twitch.ext.onAuthorized>`
+
+Returns `{ "ok": true, "skins": [...] }` for the identity-linked Twitch account in the verified JWT. It does not accept a user ID in the query string or request body.
+
+Both routes require the persistent database and the server-side secrets listed above. Until those are configured in a dedicated staging environment, a 503 response is expected. The old unauthenticated receipt-only behavior has been removed from the staging branch.
+
 ## Current limitations
 
 - `bits_store.py` contains isolated verification/storage functions only.
