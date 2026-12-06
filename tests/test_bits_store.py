@@ -94,6 +94,32 @@ class BitsStoreVerificationTests(unittest.TestCase):
         with self.assertRaises(bits_store.BitsVerificationError):
             bits_store.verify_extension_viewer_token(token)
 
+    def test_explicitly_unlinked_viewer_is_rejected(self):
+        for value in ('true', True):
+            with self.subTest(value=value):
+                token = self.make_jwt(self.viewer_claims(is_unlinked=value))
+                with self.assertRaises(bits_store.BitsVerificationError):
+                    bits_store.verify_extension_viewer_token(token)
+
+    def test_missing_unlinked_status_is_rejected(self):
+        claims = self.viewer_claims()
+        claims.pop('is_unlinked')
+        token = self.make_jwt(claims)
+        with self.assertRaises(bits_store.BitsVerificationError):
+            bits_store.verify_extension_viewer_token(token)
+
+    def test_invalid_unlinked_status_is_rejected(self):
+        for value in ('unknown', None, 1):
+            with self.subTest(value=value):
+                token = self.make_jwt(self.viewer_claims(is_unlinked=value))
+                with self.assertRaises(bits_store.BitsVerificationError):
+                    bits_store.verify_extension_viewer_token(token)
+
+    def test_boolean_false_unlinked_status_is_accepted(self):
+        token = self.make_jwt(self.viewer_claims(is_unlinked=False))
+        viewer = bits_store.verify_extension_viewer_token(token)
+        self.assertEqual(viewer['twitch_user_id'], VIEWER_ID)
+
     def test_valid_individual_skin_receipt_is_verified_against_helix(self):
         viewer = bits_store.verify_extension_viewer_token(
             self.make_jwt(self.viewer_claims())
@@ -114,11 +140,11 @@ class BitsStoreVerificationTests(unittest.TestCase):
         self.assertEqual(verified["skins"], ("divine",))
         self.assertEqual(verified["twitch_user_id"], VIEWER_ID)
 
-    def test_bundle_receipt_grants_all_four_themes(self):
+    def test_bundle_receipt_grants_all_nine_themes(self):
         viewer = bits_store.verify_extension_viewer_token(
             self.make_jwt(self.viewer_claims())
         )
-        tx = self.make_transaction(sku="skin_bundle_all")
+        tx = self.make_transaction(sku='skin_bundle_all', cost={'type': 'bits', 'amount': 700})
         with patch.object(bits_store, "_get_authoritative_transaction", return_value=tx):
             verified = bits_store.verify_bits_receipt(
                 self.make_receipt(),
@@ -128,7 +154,7 @@ class BitsStoreVerificationTests(unittest.TestCase):
             )
         self.assertEqual(
             verified["skins"],
-            ("divine", "abyss", "frost", "dragon"),
+            ('divine', 'abyss', 'frost', 'dragon', 'amethyst', 'verdant', 'storm', 'astral', 'christmas'),
         )
 
     def test_wrong_receipt_buyer_is_rejected_before_helix(self):

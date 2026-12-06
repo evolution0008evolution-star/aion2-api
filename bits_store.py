@@ -118,7 +118,13 @@ def verify_extension_viewer_token(token: str) -> dict[str, str]:
     channel_id = str(claims.get("channel_id") or "")
     twitch_user_id = str(claims.get("user_id") or "")
     opaque_user_id = str(claims.get("opaque_user_id") or "")
-    is_unlinked = str(claims.get("is_unlinked", "false")).lower() == "true"
+    raw_is_unlinked = claims.get('is_unlinked')
+    if isinstance(raw_is_unlinked, bool):
+        is_unlinked = raw_is_unlinked
+    elif isinstance(raw_is_unlinked, str) and raw_is_unlinked.strip().lower() in {'true', 'false'}:
+        is_unlinked = raw_is_unlinked.strip().lower() == 'true'
+    else:
+        raise BitsVerificationError('Twitch identity-link status is missing or invalid')
 
     if role not in {"viewer", "moderator", "broadcaster"}:
         raise BitsVerificationError("This Twitch session cannot access viewer entitlements")
