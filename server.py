@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from curl_cffi import requests as cffi_requests
 
+import eu_character_api as eu_api
+
 from bits_store import (
     BitsConfigurationError,
     BitsVerificationError,
@@ -61,6 +63,11 @@ GRADE_MAP = {
 }
 
 CHAR_STORE = {}
+EU_PLAYER_TTL = 300  # shared profile cache for five minutes
+EU_EQUIP_PARTIAL_TTL = 15  # pause before retrying remaining item tooltips
+EU_PLAYER_META = {}  # character key -> EU identity + official equipment response
+EU_EQUIP_CACHE = {}  # character key -> (timestamp, items, complete)
+EU_BOARD_CACHE = {}  # (character key, board id) -> (timestamp, board)
 NEWS_CACHE = {"ts": 0.0, "data": None}
 
 
@@ -877,6 +884,11 @@ def public_player(norm):
         nb["hasGrid"] = bool(b.get("nodes"))
         boards.append(nb)
     pl["daevanion"] = boards
+    # Internal NCSOFT lookup parameters stay server-side; the Extension only needs display fields.
+    pl["equipment"] = [
+        {k: v for k, v in item.items() if not str(k).startswith("_")}
+        for item in (pl.get("equipment") or []) if isinstance(item, dict)
+    ]
     out["player"] = pl
     return out
 
@@ -893,6 +905,10 @@ def store_push(payload):
     if not norm:
         return False, "Unrecognised player data"
     key = f"{srv}:{name.lower()}"
+    EU_PLAYER_META.pop(key, None)
+    EU_EQUIP_CACHE.pop(key, None)
+    for board_cache_key in [x for x in EU_BOARD_CACHE if x[0] == key]:
+        EU_BOARD_CACHE.pop(board_cache_key, None)
     prev_pl = (CHAR_STORE.get(key) or {}).get("player") or {}
     scraped = payload.get("scraped")
     if not isinstance(scraped, dict):  # older Bridge versions
@@ -960,7 +976,53 @@ def fetch_boards_fallback(srv_clean, name_clean):
         return [b for b in ex.map(load, ids) if b]
 
 
+
 def fetch_player(name, server):
+    """Fetch any character on an official EU server; retain fresh Bridge pushes for the owner."""
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", str(server or "Nemon")).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip()
+    if not name_clean:
+        return None, eu_api.EUCharacterApiError(400, "Invalid player name")
+
+    key = f"{srv_clean}:{name_clean.lower()}"
+    now = time.time()
+    stored = CHAR_STORE.get(key) or {}
+
+    # The local Bridge's fresh owner profile remains the preferred source.
+    if stored.get("pushed_at") and now - stored.get("pushed_at", 0) < PUSH_FRESH_SECS:
+        return stored, None
+
+    # Reuse an already-resolved official EU profile across Twitch viewers.
+    if key in EU_PLAYER_META and now - stored.get("fetched_at", 0) < EU_PLAYER_TTL:
+        return stored, None
+
+    try:
+        payload = eu_api.fetch_character(name_clean, str(server or "Nemon").strip())
+        norm = eu_api.build_player(payload)
+        if not norm or not isinstance(norm.get("player"), dict):
+            raise eu_api.EUCharacterApiError(502, "NCSOFT returned an unusable character profile")
+
+        EU_PLAYER_META[key] = {
+            "identity": payload["identity"],
+            "equipment_response": payload["equipment"],
+            "fetched_at": now,
+        }
+        CHAR_STORE[key] = norm
+        EU_EQUIP_CACHE.pop(key, None)
+        for board_cache_key in [x for x in EU_BOARD_CACHE if x[0] == key]:
+            EU_BOARD_CACHE.pop(board_cache_key, None)
+        _trim_store()
+        return norm, None
+    except eu_api.EUCharacterApiError as exc:
+        # Never silently substitute another server or another character.
+        return None, exc
+    except Exception as exc:
+        return None, eu_api.EUCharacterApiError(
+            502, f"EU character lookup failed ({type(exc).__name__})"
+        )
+
+
+def _fetch_player_siel(name, server):
     """FAST path: the player API and the Siel.tools overview page are requested in parallel.
     Item details and Daevanion layouts are loaded later, only when the viewer asks for them."""
     srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
@@ -1023,7 +1085,81 @@ def fetch_player(name, server):
     return norm, None
 
 
+
+def _get_equipment_eu(name, server, key, meta):
+    """Fetch EU item tooltips sequentially, with per-character single-flight and partial caching."""
+    now = time.time()
+    cached = EU_EQUIP_CACHE.get(key)
+    if cached:
+        age = now - cached[0]
+        ttl = EQUIP_TTL if cached[2] else EU_EQUIP_PARTIAL_TTL
+        if age < ttl:
+            return cached[1], None
+
+    with EQUIP_INFLIGHT_LOCK:
+        event = EQUIP_INFLIGHT.get(key)
+        is_owner = event is None
+        if is_owner:
+            event = threading.Event()
+            EQUIP_INFLIGHT[key] = event
+
+    if not is_owner:
+        event.wait(timeout=60)
+        current = (CHAR_STORE.get(key) or {}).get("player") or {}
+        equipment = current.get("equipment")
+        if equipment is not None:
+            return equipment, None
+        return None, "Equipment refresh is already in progress; try again shortly"
+
+    try:
+        stored_entry = CHAR_STORE.get(key) or {}
+        stored_player = stored_entry.get("player") or {}
+        base_items = stored_player.get("equipment") or []
+        items, complete, details_count, detail_error = eu_api.fetch_equipment_details(
+            meta["identity"], base_items, meta["equipment_response"]
+        )
+        stored_player["equipment"] = items
+        stored_player["equipmentDetailed"] = bool(complete)
+        timestamp = time.time()
+        EU_EQUIP_CACHE[key] = (timestamp, items, bool(complete))
+        if len(EU_EQUIP_CACHE) > 300:
+            oldest = sorted(EU_EQUIP_CACHE, key=lambda x: EU_EQUIP_CACHE[x][0])[:75]
+            for cache_key in oldest:
+                EU_EQUIP_CACHE.pop(cache_key, None)
+        print(
+            f"[EU EQUIPMENT] {stored_player.get('name', name)} / {stored_player.get('server', server)}: "
+            f"{details_count} tooltips fetched; complete={bool(complete)}"
+        )
+        return items, None
+    except eu_api.EUCharacterApiError as exc:
+        current = (CHAR_STORE.get(key) or {}).get("player") or {}
+        if current.get("equipment") is not None:
+            current["equipmentDetailed"] = False
+            return current["equipment"], None
+        return None, exc
+    except Exception as exc:
+        return None, eu_api.EUCharacterApiError(
+            502, f"EU equipment details failed ({type(exc).__name__})"
+        )
+    finally:
+        with EQUIP_INFLIGHT_LOCK:
+            if EQUIP_INFLIGHT.get(key) is event:
+                EQUIP_INFLIGHT.pop(key, None)
+            event.set()
+
+
 def get_equipment(name, server):
+    """Use official EU item-detail APIs for dynamic profiles; keep the old Bridge path intact."""
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", str(server or "Nemon")).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip()
+    key = f"{srv_clean}:{name_clean.lower()}"
+    meta = EU_PLAYER_META.get(key)
+    if meta:
+        return _get_equipment_eu(name_clean, server, key, meta)
+    return _get_equipment_siel(name, server)
+
+
+def _get_equipment_siel(name, server):
     """Load equipment once per character/server for concurrent viewers."""
     srv_clean = re.sub(r"[^a-zA-Z0-9]", "", str(server or "")).lower() or "nemon"
     name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip()
@@ -1124,7 +1260,7 @@ def get_equipment(name, server):
                 EQUIP_INFLIGHT.pop(key, None)
             event.set()
 
-def get_board(name, server, board_id):
+def _get_board_siel(name, server, board_id):
     """SLOW path (only when the viewer opens a Daevanion board)."""
     srv_clean = re.sub(r"[^a-zA-Z0-9]", "", server).lower() or "nemon"
     name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", name).strip()
@@ -1152,6 +1288,48 @@ def get_board(name, server, board_id):
     if meta and meta.get("nodes"):
         return meta, None
     return None, "Board layout unavailable right now"
+
+
+
+def get_board(name, server, board_id):
+    """Load a Daevanion board from NCSOFT for any dynamically searched EU character."""
+    srv_clean = re.sub(r"[^a-zA-Z0-9]", "", str(server or "Nemon")).lower() or "nemon"
+    name_clean = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip()
+    bid = re.sub(r"\D", "", str(board_id))
+    if not name_clean or not bid:
+        return None, eu_api.EUCharacterApiError(400, "Invalid Daevanion request")
+    key = f"{srv_clean}:{name_clean.lower()}"
+    player_meta = EU_PLAYER_META.get(key)
+    if not player_meta:
+        return _get_board_siel(name, server, board_id)
+
+    now = time.time()
+    cache_key = (key, bid)
+    cached = EU_BOARD_CACHE.get(cache_key)
+    if cached and now - cached[0] < BOARD_TTL:
+        return cached[1], None
+    summary = next(
+        (
+            item for item in ((CHAR_STORE.get(key) or {}).get("player") or {}).get("daevanion", [])
+            if str(item.get("id")) == bid
+        ),
+        None,
+    )
+    try:
+        raw = eu_api.fetch_board(player_meta["identity"], bid)
+        board = eu_api.map_board(raw, summary)
+        EU_BOARD_CACHE[cache_key] = (now, board)
+        if len(EU_BOARD_CACHE) > 300:
+            oldest = sorted(EU_BOARD_CACHE, key=lambda x: EU_BOARD_CACHE[x][0])[:75]
+            for old_key in oldest:
+                EU_BOARD_CACHE.pop(old_key, None)
+        return board, None
+    except eu_api.EUCharacterApiError as exc:
+        return None, exc
+    except Exception as exc:
+        return None, eu_api.EUCharacterApiError(
+            502, f"EU Daevanion lookup failed ({type(exc).__name__})"
+        )
 
 
 def debug_siel(name, server):
@@ -1340,7 +1518,7 @@ class HubHandler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True, "skins": skins})
 
         if parsed.path in ("/", "/health"):
-            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.21-staging", "cached": len(CHAR_STORE), "bits_staging_enabled": BITS_ROUTES_ENABLED})
+            return self._send_json(200, {"status": "AION DAEVA HUB Backend Running", "version": "0.0.22-staging", "cached": len(CHAR_STORE), "bits_staging_enabled": BITS_ROUTES_ENABLED})
 
         if parsed.path == "/player":
             name = (qs.get("name") or [""])[0]
@@ -1348,14 +1526,20 @@ class HubHandler(BaseHTTPRequestHandler):
             data, err = fetch_player(name, server)
             if data:
                 return self._send_json(200, public_player(data))
-            return self._send_json(404, {"error": err or "Player not found"})
+            status = getattr(err, "status", 404)
+            return self._send_json(status, {"error": str(err) if err else "Player not found"})
 
         if parsed.path == "/equipment":
             name = (qs.get("name") or [""])[0]
             server = (qs.get("server") or ["Nemon"])[0]
             eq, err = get_equipment(name, server)
             if eq is not None:
-                return self._send_json(200, {"equipment": eq, "detailed": _has_details(eq)})
+                srv_key = re.sub(r"[^a-zA-Z0-9]", "", str(server or "Nemon")).lower() or "nemon"
+                name_key = re.sub(r"[^a-zA-Z0-9_-]", "", str(name or "")).strip().lower()
+                key = f"{srv_key}:{name_key}"
+                eu_player = (CHAR_STORE.get(key) or {}).get("player") or {}
+                detailed = bool(eu_player.get("equipmentDetailed")) if key in EU_PLAYER_META else _has_details(eq)
+                return self._send_json(200, {"equipment": eq, "detailed": detailed})
             error_message = err or "Equipment unavailable"
             if "429 cooldown" in error_message.lower():
                 retry_after = max(1, int(_SIEL_RATE_LIMIT_UNTIL - time.time() + 0.999))
@@ -1364,7 +1548,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     {"error": error_message, "retryAfter": retry_after},
                     {"Retry-After": retry_after},
                 )
-            return self._send_json(404, {"error": error_message})
+            return self._send_json(getattr(err, "status", 404), {"error": str(err) if err else error_message})
 
         if parsed.path == "/daevanion":
             name = (qs.get("name") or [""])[0]
@@ -1373,7 +1557,7 @@ class HubHandler(BaseHTTPRequestHandler):
             board, err = get_board(name, server, board_id)
             if board:
                 return self._send_json(200, {"board": board})
-            return self._send_json(404, {"error": err or "Board unavailable"})
+            return self._send_json(getattr(err, "status", 404), {"error": str(err) if err else "Board unavailable"})
 
         if parsed.path == "/debug":
             name = (qs.get("name") or ["Teiza"])[0]
@@ -1391,6 +1575,6 @@ class HubHandler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     server = ThreadingHTTPServer(("0.0.0.0", PORT), HubHandler)
-    print(f"AION DAEVA HUB Backend v0.0.21-staging listening on port {PORT}")
+    print(f"AION DAEVA HUB Backend v0.0.22-staging listening on port {PORT}")
     print(f"Bits staging routes enabled: {BITS_ROUTES_ENABLED}")
     server.serve_forever()
