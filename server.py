@@ -152,81 +152,40 @@ def _siel_slot_id(node):
 
 
 def _siel_item_icon(node):
-    def inside_skill(candidate):
-        current = candidate
-        while current is not None and current is not node:
-            if _siel_classes(current) & {"it-skills", "arc-skills", "sk", "skill", "skill-item"}:
-                return True
-            current = current.parent
-        return False
-
-    def clean_candidate(value):
-        value = html_lib.unescape(str(value or "")).strip()
-        if not value:
-            return ""
-        if value.startswith("//"):
-            value = "https:" + value
-        if value.lower().startswith("data:image") and len(value) < 100:
-            return ""
-        if "_SKILL_" in value.upper():
-            return ""
-        if re.search(r"(?:^|[/_-])(?:pixel|spacer|placeholder)(?:[._?/-]|$)", value, re.I):
-            return ""
-        return value
-
-    # Lazy-load URLs are examined before src so placeholders are ignored.
-    preferred_attrs = (
-        "data-src", "data-original", "data-lazy-src", "data-image",
-        "data-icon", "data-icon-url", "src",
-    )
     for candidate in node.walk():
-        if inside_skill(candidate):
+        if candidate.tag != "img":
             continue
-        attrs = candidate.attrs or {}
-        values = []
-        if candidate.tag == "img" or any(k in attrs for k in preferred_attrs):
-            for attr in preferred_attrs:
-                value = attrs.get(attr, "")
-                if value:
-                    values.append(value)
-            srcset = attrs.get("srcset", "")
-            if srcset:
-                values.extend(part.strip().split()[0] for part in srcset.split(",") if part.strip())
-        style = attrs.get("style", "")
-        if style:
-            values.extend(re.findall(r"url\(\s*['\"]?(.*?)['\"]?\s*\)", style, re.I))
-        for value in values:
-            cleaned = clean_candidate(value)
-            if cleaned:
-                return cleaned
-    return ''
+        src = candidate.attrs.get("src", "")
+        cur = candidate.parent
+        in_skills = False
+        while cur is not None and cur is not node:
+            if _siel_has_class(cur, "it-skills") or _siel_has_class(cur, "arc-skills"):
+                in_skills = True
+                break
+            cur = cur.parent
+        if not in_skills and src and "_SKILL_" not in src.upper():
+            return html_lib.unescape(src)
+    return ""
+
 
 def _siel_skill_lines(node):
+    """PASSIVE/ACTIVE CLASSIFIER V2 — classify skill icons using flexible metadata.
+
+    Siel has used more than one passive-icon filename convention. Do not rely
+    only on the exact substring ``_SKILL_PASSIVE_``: also inspect image alt/title,
+    CSS classes, and common data attributes. Everything not positively marked
+    passive retains the previous active fallback, preserving the existing API
+    response shape and the current UI.
+    """
     passives, actives = [], []
-    skill_container_classes = {"it-skills", "arc-skills", "skills", "skill-list"}
-    skill_entry_classes = {"sk", "skill", "skill-item", "skill-row"}
-
     for skill_block in node.walk():
-        if not (_siel_classes(skill_block) & skill_container_classes):
+        if not (_siel_has_class(skill_block, "it-skills") or _siel_has_class(skill_block, "arc-skills")):
             continue
-        entries = []
-        for candidate in skill_block.walk():
-            if candidate is skill_block or not (_siel_classes(candidate) & skill_entry_classes):
-                continue
-            parent = candidate.parent
-            nested = False
-            while parent is not None and parent is not skill_block:
-                if _siel_classes(parent) & skill_entry_classes:
-                    nested = True
-                    break
-                parent = parent.parent
-            if not nested:
-                entries.append(candidate)
-
-        for skill in entries:
-            name_node = _siel_find(skill, "sk-n") or _siel_find(skill, "skill-name")
+        skills = _siel_find_all(skill_block, "sk")
+        for skill in skills:
+            name_node = _siel_find(skill, "sk-n")
             name = _siel_text(name_node) if name_node else ""
-            ranks = [x for x in skill.walk() if x.tag in ("b", "strong")]
+            ranks = [x for x in skill.walk() if x.tag == "b"]
             rank = _siel_text(ranks[-1]) if ranks else ""
             line = name or _siel_text(skill)
             if name and rank and rank not in line:
@@ -234,25 +193,25 @@ def _siel_skill_lines(node):
             if not line:
                 continue
 
+            # Siel may identify passive skills in the image filename, its
+            # alt/title, or a class/data attribute on the image or .sk wrapper.
             hints = []
             for element in skill.walk():
-                for attr_name, value in (element.attrs or {}).items():
+                attrs = element.attrs or {}
+                for attr_name in (
+                    "src", "alt", "title", "class", "aria-label",
+                    "data-type", "data-kind", "data-skill-type", "data-skill",
+                    "data-icon",
+                ):
+                    value = attrs.get(attr_name, "")
                     if value:
                         hints.append(str(value))
-            parent = skill.parent
-            while parent is not None and parent is not skill_block:
-                for attr_name, value in (parent.attrs or {}).items():
-                    if value:
-                        hints.append(str(value))
-                parent = parent.parent
+            passive = any("passive" in value.casefold() for value in hints)
 
-            decoded = [html_lib.unescape(value).replace("%5F", "_").casefold() for value in hints]
-            is_passive = any("passive" in value for value in decoded)
-            target = passives if is_passive else actives
+            target = passives if passive else actives
             if line not in target:
                 target.append(line)
     return passives, actives
-
 class _SielHTMLParser(HTMLParser):
     VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
@@ -490,68 +449,28 @@ def _grade_of(cls_str):
 
 
 def parse_overview_slots(page_html):
-    if not page_html:
-        return []
-    parser = _SielHTMLParser()
-    try:
-        parser.feed(page_html)
-        parser.close()
-    except Exception:
-        return []
-
+    """Equipment icons / names / enchant levels from the Siel.tools overview 'doll'."""
     items = []
-    by_slot = {}
-    slot_pattern = re.compile(r"#(?:slot[-_]?)?(\d+|wings|pet)(?:\b|$)", re.I)
-    for anchor in parser.root.walk():
-        if anchor.tag != "a":
-            continue
-        match = slot_pattern.search(anchor.attrs.get("href", ""))
-        if not match:
-            continue
-        slot_id = match.group(1).lower()
-        class_text = anchor.attrs.get("class", "")
-        title_attr = html_lib.unescape(anchor.attrs.get("title", "")).strip()
-        clean_title = re.sub(r"\s*\+\s*\d+\s*$", "", title_attr).strip()
-        name = clean_title or _siel_text(anchor) or SLOT_NAMES.get(slot_id, f"Item {slot_id}")
-
-        enchant = None
-        for candidate in anchor.walk():
-            if candidate.tag in ("b", "strong"):
-                value = re.search(r"\+?\s*(\d+)", _siel_text(candidate))
-                if value:
-                    enchant = int(value.group(1))
-                    break
-        if enchant is None:
-            value = re.search(r"\+\s*(\d+)\s*$", title_attr)
-            if value:
-                enchant = int(value.group(1))
-
-        item_type = (
-            "arcana" if slot_id in ("41", "42", "43", "44", "45")
-            else "wing" if slot_id == "wings"
-            else "pet" if slot_id == "pet"
-            else "equipment"
-        )
-        item = {
-            "id": slot_id, "slot": SLOT_NAMES.get(slot_id, f"Slot {slot_id}"),
-            "name": name, "icon": _siel_item_icon(anchor),
-            "rarity": _grade_of(class_text), "enchant": enchant, "itemType": item_type,
-            "stats": [], "additionalStats": [], "magicStones": [],
-            "passives": [], "actives": [], "level": None,
-            "appearance": None, "itemLevel": None, "meta": "",
-        }
-        if slot_id in by_slot:
-            existing = items[by_slot[slot_id]]
-            if not existing.get("icon") and item.get("icon"):
-                existing["icon"] = item["icon"]
-            continue
-        by_slot[slot_id] = len(items)
-        items.append(item)
+    pattern = r'<a[^>]+class="slot\s+([^"]*)"[^>]+title="([^"]*)"[^>]+href="[^"]*#(?:slot-)?(\d+|wings|pet)"[^>]*>(.*?)</a>'
+    for cls_str, title_attr, slot_id, inner in re.findall(pattern, page_html, flags=re.I | re.S):
+        img_m = re.search(r'<img[^>]+src="([^"]+)"', inner, flags=re.I)
+        enc_m = re.search(r'<b>\s*\+?(\d+)\s*</b>', inner, flags=re.I)
+        clean_title = re.sub(r"\s*\+\d+\s*$", "", html_lib.unescape(title_attr)).strip()
+        items.append({
+            "id": slot_id,
+            "slot": SLOT_NAMES.get(slot_id, f"Slot {slot_id}"),
+            "name": clean_title or SLOT_NAMES.get(slot_id, f"Item {slot_id}"),
+            "icon": img_m.group(1) if img_m else "",
+            "rarity": _grade_of(cls_str),
+            "enchant": int(enc_m.group(1)) if enc_m else None,
+            "itemType": ("arcana" if slot_id in ("41", "42", "43", "44", "45") else ("wing" if slot_id == "wings" else ("pet" if slot_id == "pet" else "equipment"))),
+            "stats": [], "additionalStats": [], "magicStones": [], "passives": [], "actives": [],
+            "level": None, "appearance": None, "itemLevel": None, "meta": "",
+        })
     return items
 
 def merge_gear(overview_items, gear_cards):
-    overview_items = [dict(x) for x in (overview_items or []) if isinstance(x, dict)]
-    gear_cards = [dict(x) for x in (gear_cards or []) if isinstance(x, dict)]
+    """Merge detailed item data onto overview slots without mixing item categories."""
     detail_keys = (
         "stats", "additionalStats", "magicStones", "passives", "actives",
         "meta", "itemLevel", "level", "appearance", "itemType",
@@ -563,25 +482,19 @@ def merge_gear(overview_items, gear_cards):
         return gear_cards
 
     used = set()
-    def compatible(overview_item, card):
-        left = str(overview_item.get("itemType") or "").casefold()
-        right = str(card.get("itemType") or "").casefold()
-        return not left or not right or left == right
 
     def pick(overview_item):
-        overview_id = str(overview_item.get("id") or "").lower().replace("slot-", "")
-        if overview_id:
-            for i, card in enumerate(gear_cards):
-                card_id = str(card.get("id") or "").lower().replace("slot-", "")
-                if i not in used and card_id == overview_id and compatible(overview_item, card):
-                    return i
-        overview_name = str(overview_item.get("name") or "").strip().casefold()
-        if overview_name:
-            for i, card in enumerate(gear_cards):
-                card_name = str(card.get("name") or "").strip().casefold()
-                if i not in used and card_name == overview_name and compatible(overview_item, card):
-                    return i
-        return None
+        candidates = [
+            i for i, card in enumerate(gear_cards)
+            if i not in used
+            and card.get("name", "").strip().casefold() == overview_item.get("name", "").strip().casefold()
+            and (not overview_item.get("itemType") or not card.get("itemType")
+                 or overview_item.get("itemType") == card.get("itemType"))
+        ]
+        for i in candidates:
+            if gear_cards[i].get("enchant") == overview_item.get("enchant"):
+                return i
+        return candidates[0] if candidates else None
 
     for overview_item in overview_items:
         idx = pick(overview_item)
